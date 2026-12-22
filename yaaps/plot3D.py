@@ -279,6 +279,17 @@ class _Render3D(Plot):
             self.cax.clear()
 
 
+def _software_gl(plotter) -> bool:
+    """
+    Whether the plotter draws with Mesa's software rasteriser (llvmpipe), as on a
+    cluster login node. Translucent surfaces vanish there under depth peeling
+    (seen with Mesa 24.0), so they are left to VTK's default blending, which
+    sorts them less exactly.
+    """
+    plotter.render()  # the capabilities are those of an existing GL context
+    return "llvmpipe" in plotter.render_window.ReportCapabilities()
+
+
 def _source(sim: "Simulation", var: str | MeshData, out: str | None) -> MeshData:
     """A 3D `Native` for a variable name; a `MeshData` (e.g. a `Derived`) passes through."""
     return var if isinstance(var, MeshData) else Native(sim, var, "xyz", out)
@@ -406,7 +417,7 @@ class IsoPlot(_Render3D):
                     ambient=0.3,
                     diffuse=0.8,
                 )
-        if self.opacity.min() < 1:
+        if self.opacity.min() < 1 and not _software_gl(plotter):
             plotter.enable_depth_peeling(number_of_peels=8)
         self.set_camera(plotter, time)
 
