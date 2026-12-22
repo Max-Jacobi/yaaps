@@ -286,7 +286,9 @@ def _software_gl(plotter) -> bool:
     (seen with Mesa 24.0), so they are left to VTK's default blending, which
     sorts them less exactly.
     """
-    plotter.render()  # the capabilities are those of an existing GL context
+    # the capabilities need a GL context, which pyvista's own render() does not
+    # create before the first show() or screenshot()
+    plotter.render_window.Render()
     return "llvmpipe" in plotter.render_window.ReportCapabilities()
 
 
