@@ -184,6 +184,10 @@ Short aliases (e.g. `"rho"` for `"hydro.prim.rho"`) are listed in the [Decoratio
 | Full `Simulation` API | [simulation.md](simulation.md) |
 | Native / Derived / Vector data loaders | [datatypes.md](datatypes.md) |
 | All plot classes and animation helpers | [plot2D.md](plot2D.md) |
+| Isosurfaces and volume rendering of 3D dumps | [plot3D.md](plot3D.md) |
+| Gravitational waveforms | [waveform.md](waveform.md) |
+| AthenaK pdf histograms | [pdf.md](pdf.md) |
+| Spherical surfaces and sky maps | [surface.md](surface.md) |
 | Label formatting and unit conversion | [plot_formatter.md](plot_formatter.md) |
 | Unit conversion factors and LaTeX labels | [units.md](units.md) |
 | Variable aliases and colormap defaults | [decorations.md](decorations.md) |

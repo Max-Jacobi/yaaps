@@ -13,7 +13,7 @@ from yaaps import Simulation
 ## Constructor
 
 ```python
-Simulation(path, input_path=None)
+Simulation(path, input_path=None, parent=None)
 ```
 
 **Parameters**
@@ -22,6 +22,11 @@ Simulation(path, input_path=None)
 |-----------|------|---------|-------------|
 | `path` | `str` | — | Path to the simulation output directory. |
 | `input_path` | `str \| None` | `None` | Explicit path to the `.inp` or `.par` parameter file. If `None`, the constructor searches `path` for a valid file automatically. |
+| `parent` | `str \| list[str] \| None` | `None` | Directory of the run this one was branched off (restarted from its checkpoint into a new directory), absolute or relative to `path`. A list names a chain, oldest first. Also read from `"parent"` in `metadata.json`. |
+
+**Parent runs.** With a parent, history files, trackers, waveforms and dumps of the parent are joined to those of the run itself. The parent is cut where the branch begins: its history rows from the first time of the branch on, and its dumps from the time of the branch's first dump on, are dropped.
+
+**Restart directories.** `output-0000`, `output-0001`, ... below `path` are merged for both codes. For ASCII files a later segment replaces the rows of earlier ones from its first time on. For dumps of the same iteration the newer file wins.
 
 **Without a parameter file** the parameters are recovered from the output, in this order:
 
@@ -87,11 +92,13 @@ sim.scrape  # -> AthdfScraper | AthkScraper
 Returns the directory scraper used internally to locate and read the mesh dumps. Cached after the first access.
 
 - `AthdfScraper` (GRAthena++) reads `<problem_id>.outN.<iter>.athdf`, merging `output-XXXX` restart directories.
-- `AthkScraper` (AthenaK) reads `bin/<basename>.<id>.<NNNNN>.bin`. The output `id` plays the role of `outN`. Dumps are indexed by the cycle stored in their header, because `NNNNN` counts the dumps of one output block and means different times in outputs with different `dt`. Only slices are supported; 3D `.bin` and `.cbin` dumps are not. Outputs written with `ghost_zones = true` are read with their ghost zones, like GRAthena++ dumps; the others get their neighbour data from the [`BlockTree`](datatypes.md#class-blocktree).
+- `AthkScraper` (AthenaK) reads `bin/<basename>.<id>.<NNNNN>.bin` and the coarsened `cbin_*/<basename>.<id>.<NNNNN>.cbin`, in the run directory or in its restart directories. The output `id` plays the role of `outN`. Dumps are indexed by the cycle stored in their header, because `NNNNN` counts the dumps of one output block and means different times in outputs with different `dt`. Slices and 3D dumps are both indexed; 3D dumps larger than 256 MB are memory-mapped. Dumps written with `single_file_per_rank` (`bin/rank_XXXXXXXX/`) are joined. Outputs written with `ghost_zones = true` are read with their ghost zones, like GRAthena++ dumps; the others get their neighbour data from the [`BlockTree`](datatypes.md#class-blocktree).
 
 Both keep the same `.yaaps_scrape_cache.json` index and offer the same lookups.
 
 ---
+
+When several outputs hold the same variable on the same sampling (two slices at different positions, a coarsened and a full-resolution 3D dump), one of them is the default: for AthenaK the one with the fewest cells per block, so a `.cbin` dump comes before the full 3D one. A warning names the others, and `out=` on [`Native`](datatypes.md) and `Derived`, or on the scraper's `get_*` methods, selects one by its output name.
 
 ## Methods
 
@@ -111,6 +118,19 @@ Loads waveform extraction data at the given radius.
 | `prefix` | `str` | `"wav"` | Filename prefix; the file is expected at `{path}/{prefix}_r{radius:.2f}.txt`. |
 
 **Returns** – `dict` mapping column names to NumPy arrays.
+
+---
+
+### `psi4`, `strain`, `surfaces`, `pdf`
+
+```python
+sim.psi4(radius, l=2, m=2)                         # -> (t, r * Psi4)
+sim.strain(radius, l=2, m=2, mass=None, f0=None)   # -> dict with u, h, amp, phase, omega, t_merg
+sim.surfaces(radius=None, i_radius=0, **kwargs)    # -> surface.SphSurfaces | surface.Surfaces
+sim.pdf(id=None)                                   # -> yaaps.pdf.Pdf
+```
+
+Shortcuts into [`yaaps.waveform`](waveform.md), [`yaaps.surface`](surface.md) and [`yaaps.pdf`](pdf.md). The first two need watpy for the strain, the third needs `surface_analysis`.
 
 ---
 

@@ -96,6 +96,10 @@ sampling = "xy"
 
 # Specific times to plot (finds nearest available)
 times = [0.0, 500.0, 1000.0, 1500.0, 2000.0]
+# Or times after merger, for runs with "t_merg" in their metadata.json. Each
+# simulation is then shown at its own t_merg + t (time_min and time_max below
+# count from the merger too). Works in every section type that takes `times`.
+# times_pm = [0.0, 5.0, 10.0]
 
 # Or use time range:
 # time_min = 0.0

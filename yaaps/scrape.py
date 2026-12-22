@@ -136,6 +136,7 @@ class AthdfScraper:
         dir_data: str,
         N_B: int | float | list | tuple,
         source_dirs: list | None = None,
+        n_parent: int = 0,
     ):
         self.dir_data = os.path.abspath(dir_data)
         if isinstance(N_B, (int, float)):
@@ -157,9 +158,41 @@ class AthdfScraper:
         self._out_num_variables: dict[str, tuple] = {}
         self._out_ng: dict[str, tuple] = {}
         self._out_max_shape: dict[str, tuple] = {}
+        # every variable under the name of its output, for `out=` lookups, and
+        # the outputs that lost the default key to another one
+        self._outs: dict[tuple, tuple] = {}
+        self._shadowed: dict[tuple, list] = {}
 
         self._scan()
+        if n_parent:
+            self._drop_superseded(self._source_dirs[:n_parent])
         self._var_map = self._parse_to_var_key()
+
+    def _drop_superseded(self, parents: list) -> None:
+        """Drop the dumps a parent run wrote after this run branched off it."""
+        parents = tuple(os.path.join(p, "") for p in parents)
+        own_times = [
+            self._times[out][it]
+            for out, fns in self._fns.items()
+            for it, fn in fns.items()
+            if not fn.startswith(parents)
+        ]
+        t0 = min(own_times, default=np.inf)
+        for out, fns in self._fns.items():
+            times = self._times[out]
+            for it in [it for it, fn in fns.items() if fn.startswith(parents) and times[it] >= t0]:
+                del fns[it], times[it]
+            iters = sorted(fns)
+            self._iters_arr[out] = np.array(iters, dtype=np.int64)
+            self._times_arr[out] = np.array([times[it] for it in iters], dtype=np.float64)
+
+    def _register(self, var_map: dict, var: str, slicing: tuple, ghosts: bool, info: tuple):
+        """File a variable under its default key and under the name of its output."""
+        key = (var, slicing, ghosts)
+        if key in var_map and var_map[key][0] != info[0]:
+            self._shadowed.setdefault(key, []).append(var_map[key][0])
+        var_map[key] = info
+        self._outs[(var, slicing, info[0])] = info
 
     # -- scanning / caching --------------------------------------------
 
@@ -388,22 +421,36 @@ class AthdfScraper:
                         dataset_index = vix
                         break
                 dataset_name = dataset_names[dataset_index]
-                var_map[(var, slicing, have_ghosts)] = (out, var_index, dg, dataset_name)
+                self._register(
+                    var_map, var, slicing, have_ghosts, (out, var_index, dg, dataset_name)
+                )
         return var_map
 
     @lru_cache(maxsize=None, typed=True)  # noqa: B019 -- intentional cache on long-lived scraper instance
-    def _parse_var_info(self, var: str, sampling, with_ghosts: bool = True) -> tuple:
+    def _parse_var_info(
+        self, var: str, sampling, with_ghosts: bool = True, out: str | None = None
+    ) -> tuple:
         if isinstance(sampling, str):
             sampling = (sampling,)
         slicing = tuple(val[:2] for val in sampling)
-        var_key = (var, slicing, with_ghosts)
+        # an output named explicitly wins over the (var, slicing, ghosts) default
+        table = self._var_map if out is None else self._outs
+        var_key = (var, slicing, with_ghosts if out is None else out)
         try:
-            var_info = self._var_map[var_key]
+            var_info = table[var_key]
         except KeyError:
             raise KeyError(
                 f"Could not find data corresponding to key: {var_key}.\n"
-                f"Known keys (var, slicing, with_ghosts): {list(self._var_map.keys())}"
+                f"Known keys (var, slicing, {'with_ghosts' if out is None else 'out'}): "
+                f"{list(table.keys())}"
             ) from None
+        if out is None and var_key in self._shadowed:
+            warnings.warn(
+                f"{var!r} on {slicing} is also in output(s) {self._shadowed[var_key]}; "
+                f"using {var_info[0]!r}. Pass out=... to choose.",
+                RuntimeWarning,
+                stacklevel=3,
+            )
         return sampling, var_info
 
     # -- public API --------------------------------------------------------
@@ -412,18 +459,29 @@ class AthdfScraper:
         """Return the ``(var, slicing, has_ghosts) -> (out, var_index, dg, dataset_name)`` map."""
         return self._var_map
 
-    def get_var_info(self, var: str, sampling, with_ghosts: bool = True) -> tuple:
-        """Given a variable and sampling, return ``(out, var_index, dg, dataset_name)``."""
-        return self._parse_var_info(var, sampling, with_ghosts)[1]
+    def get_var_info(
+        self, var: str, sampling, with_ghosts: bool = True, out: str | None = None
+    ) -> tuple:
+        """
+        Given a variable and sampling, return ``(out, var_index, dg, dataset_name)``.
 
-    def get_available_iters(self, var: str, sampling, with_ghosts: bool = True) -> np.ndarray:
+        When several outputs hold the variable on that sampling, `out` picks
+        one by name; `with_ghosts` is ignored then.
+        """
+        return self._parse_var_info(var, sampling, with_ghosts, out)[1]
+
+    def get_available_iters(
+        self, var: str, sampling, with_ghosts: bool = True, out: str | None = None
+    ) -> np.ndarray:
         """Return the sorted array of iterations that actually exist on disk."""
-        out = self._parse_var_info(var, sampling, with_ghosts)[1][0]
+        out = self._parse_var_info(var, sampling, with_ghosts, out)[1][0]
         return self._iters_arr[out].copy()
 
-    def get_available_times(self, var: str, sampling, with_ghosts: bool = True) -> np.ndarray:
+    def get_available_times(
+        self, var: str, sampling, with_ghosts: bool = True, out: str | None = None
+    ) -> np.ndarray:
         """Return simulation times aligned 1:1 with :meth:`get_available_iters`."""
-        out = self._parse_var_info(var, sampling, with_ghosts)[1][0]
+        out = self._parse_var_info(var, sampling, with_ghosts, out)[1][0]
         return self._times_arr[out].copy()
 
     def get_iter_time(self, out: str, iterate: int) -> float:
@@ -435,9 +493,11 @@ class AthdfScraper:
                 f"No cached Time for out={out!r} iterate={iterate} in {self.dir_data!r}."
             ) from None
 
-    def get_iter_from_time(self, var: str, sampling, time: float, with_ghosts: bool = True) -> int:
+    def get_iter_from_time(
+        self, var: str, sampling, time: float, with_ghosts: bool = True, out: str | None = None
+    ) -> int:
         """Snap a requested time to the nearest iteration that actually exists on disk."""
-        out = self._parse_var_info(var, sampling, with_ghosts)[1][0]
+        out = self._parse_var_info(var, sampling, with_ghosts, out)[1][0]
         iters, times = self._iters_arr[out], self._times_arr[out]
         idx = np.searchsorted(times, time)
         if idx <= 0:
@@ -515,8 +575,8 @@ class AthdfScraper:
     def get_tree(self, out: str, sampling: tuple, iterate: int) -> BlockTree:
         """Return the neighbour tree of a dump that was written without ghost zones."""
         lloc, levels = self._logical(out, iterate)
-        x, y = self.get_grid(out, sampling, iterate)
-        return BlockTree(lloc[:, [int(s[1]) - 1 for s in sampling]], levels, x, y)
+        coords = self.get_grid(out, sampling, iterate, strip_dg=self._out_ng[out][1])
+        return BlockTree(lloc[:, [int(s[1]) - 1 for s in sampling]], levels, *coords)
 
     def get_var(
         self,
@@ -525,16 +585,17 @@ class AthdfScraper:
         iterate: int = 0,
         with_ghosts: bool = True,
         strip_dg: int = 0,
+        out: str | None = None,
     ) -> np.ndarray:
         """Extract field data for a variable at a given iteration."""
-        sampling, var_info = self._parse_var_info(var, sampling, with_ghosts)
+        sampling, var_info = self._parse_var_info(var, sampling, with_ghosts, out)
         out, var_index, dg, dataset_name = var_info
 
         fn_data = self.get_iter_fn(out, iterate)
         with h5py.File(fn_data, "r") as f:
-            dataset = np.array(f[dataset_name])
+            field = f[dataset_name][var_index]
 
-        return self._extract_var(dataset, var_index, out, sampling, strip_dg)
+        return self._extract_var(field, out, sampling, strip_dg)
 
     def get_grid_and_var(
         self,
@@ -550,15 +611,15 @@ class AthdfScraper:
         single file open - use this instead of separate get_grid()/get_var()
         calls when loading both (the common case) to halve HDF5 opens.
         """
-        sampling, var_info = self._parse_var_info(var, sampling, with_ghosts)
+        sampling, var_info = self._parse_var_info(var, sampling, with_ghosts, out)
         _, var_index, dg, dataset_name = var_info
 
         fn_data = self.get_iter_fn(out, iterate)
         with h5py.File(fn_data, "r") as f:
             xyz = [np.array(f[grid_var]) for grid_var in sampling]
-            dataset = np.array(f[dataset_name])
+            field = f[dataset_name][var_index]
 
-        field_data = self._extract_var(dataset, var_index, out, sampling, strip_dg)
+        field_data = self._extract_var(field, out, sampling, strip_dg)
 
         if strip_dg > 0:
             _, ng = self._out_ng[out]
@@ -569,10 +630,8 @@ class AthdfScraper:
 
         return xyz, field_data
 
-    def _extract_var(
-        self, dataset, var_index: int, out: str, sampling, strip_dg: int
-    ) -> np.ndarray:
-        field_data = np.transpose(dataset[var_index], (0, 3, 2, 1)).squeeze()
+    def _extract_var(self, field, out: str, sampling, strip_dg: int) -> np.ndarray:
+        field_data = np.transpose(field, (0, 3, 2, 1)).squeeze()
 
         if strip_dg > 0:
             _, ng = self._out_ng[out]
@@ -588,7 +647,8 @@ class AthdfScraper:
 
 # -- AthenaK ---------------------------------------------------------------
 
-_BIN_RE = re.compile(r"^(?P<stem>.+)\.(?P<out>[^.]+)\.(?P<num>\d+)\.bin$")
+_BIN_RE = re.compile(r"^(?P<stem>.+)\.(?P<out>[^.]+)\.(?P<num>\d+)\.c?bin$")
+_MMAP_BYTES = 1 << 28  # dumps larger than this are memory-mapped, not read
 
 
 def _bin_head(fn: str) -> tuple[dict, int]:
@@ -618,14 +678,27 @@ def bin_parfile(fn: str) -> list[str]:
         return f.read(int(head["header offset"])).decode("ascii", "replace").splitlines()
 
 
+def _rank_files(fn: str) -> list[str]:
+    """Return the per-rank pieces of a dump (``single_file_per_rank``), else just `fn`."""
+    rank_dir, name = os.path.split(fn)
+    parent, rank = os.path.split(rank_dir)
+    if not rank.startswith("rank_"):
+        return [fn]
+    return [os.path.join(parent, r, name) for r in sorted(os.listdir(parent)) if r[:5] == "rank_"]
+
+
 def _bin_layout(fn: str) -> tuple[dict, int, np.dtype]:
     """Return header, data offset and the record dtype of one meshblock."""
-    head, start = _bin_head(fn)
-    with open(fn, "rb") as f:
-        f.seek(start)
-        idx = np.fromfile(f, "<i4", 6)
-        size = f.seek(0, os.SEEK_END)
-    if len(idx) < 6:
+    # a rank that owns no block of a slice writes the header alone
+    for piece in _rank_files(fn):
+        head, start = _bin_head(piece)
+        with open(piece, "rb") as f:
+            f.seek(start)
+            idx = np.fromfile(f, "<i4", 6)
+            size = f.seek(0, os.SEEK_END)
+        if len(idx) == 6:
+            break
+    else:
         raise OSError(f"No meshblock data in {fn}")
     nx1, nx2, nx3 = (idx[1::2] - idx[::2] + 1).tolist()  # cells written per block
     rec = np.dtype(
@@ -643,21 +716,28 @@ def _bin_layout(fn: str) -> tuple[dict, int, np.dtype]:
 
 @lru_cache(maxsize=4)
 def _read_bin(fn: str) -> np.ndarray:
-    """Read all meshblock records of an AthenaK .bin dump."""
-    _, start, rec = _bin_layout(fn)
-    return np.fromfile(fn, rec, offset=start)
+    """Return all meshblock records of an AthenaK .bin or .cbin dump."""
+    _, _, rec = _bin_layout(fn)
+    parts = []
+    for piece in _rank_files(fn):
+        start = _bin_head(piece)[1]
+        if os.path.getsize(piece) > _MMAP_BYTES:
+            # a 3D dump: map it, so that only the variables asked for are read
+            parts.append(np.memmap(piece, rec, "r", offset=start))
+        else:
+            parts.append(np.fromfile(piece, rec, offset=start))
+    return parts[0] if len(parts) == 1 else np.concatenate(parts)
 
 
 class AthkScraper(AthdfScraper):
     """
-    Scrape the ``bin/`` directory of an AthenaK run.
+    Scrape the ``bin/`` and ``cbin_*/`` directories of an AthenaK run.
 
-    Files are named ``<basename>.<id>.<NNNNN>.bin``. The output ``id`` plays
-    the role of the athdf "outN" set. NNNNN counts the dumps of one output
-    block, so it means different times in outputs with different ``dt``;
-    dumps are therefore indexed by the cycle stored in their header, which
-    is shared by all outputs. AthenaK restarts in place and keeps numbering,
-    so there are no restart directories to merge.
+    Files are named ``<basename>.<id>.<NNNNN>.bin`` (``.cbin`` for coarsened
+    dumps). The output ``id`` plays the role of the athdf "outN" set. NNNNN
+    counts the dumps of one output block, so it means different times in
+    outputs with different ``dt``; dumps are therefore indexed by the cycle
+    stored in their header, which is shared by all outputs.
 
     Blocks carry no coordinates: cell positions are built from the block
     bounds. Ghost zones are present only in outputs with ``ghost_zones =
@@ -665,28 +745,48 @@ class AthkScraper(AthdfScraper):
     """
 
     def _scan(self) -> None:
-        bin_dir = os.path.join(self.dir_data, "bin")
         try:
             with open(self._cache_path()) as f:
                 cached = json.load(f)["athk"]
         except (OSError, ValueError, KeyError, TypeError):
             cached = {}
 
+        self._out_nb: dict[str, tuple] = {}  # cells per block, less for coarsened outputs
         raw: dict[str, list] = {}
-        try:
-            entries = list(os.scandir(bin_dir))
-        except OSError as exc:
-            raise RuntimeError(f"Cannot list directory {bin_dir}: {exc}") from exc
-        for entry in entries:
-            m = _BIN_RE.match(entry.name)
-            if m is None:
-                continue
-            st = entry.stat()
-            raw.setdefault(m.group("out"), []).append(
-                (int(m.group("num")), entry.name, entry.path, st.st_mtime, st.st_size)
-            )
+        for src in self._source_dirs:
+            try:
+                subdirs = [s for s in os.listdir(src) if s == "bin" or s.startswith("cbin_")]
+            except OSError as exc:
+                raise RuntimeError(f"Cannot list directory {src}: {exc}") from exc
+            for sub in subdirs:
+                try:
+                    entries = list(os.scandir(os.path.join(src, sub)))
+                    # single_file_per_rank: each rank directory holds a piece of every
+                    # dump under the same name, so the first one lists them all
+                    ranks = sorted(e.path for e in entries if e.name.startswith("rank_"))
+                    if ranks:
+                        entries = list(os.scandir(ranks[0]))
+                except OSError:
+                    continue
+                for entry in entries:
+                    m = _BIN_RE.match(entry.name)
+                    if m is None:
+                        continue
+                    st = entry.stat()
+                    key = os.path.relpath(entry.path, self.dir_data)
+                    raw.setdefault(m.group("out"), []).append(
+                        (int(m.group("num")), key, entry.path, st.st_mtime, st.st_size)
+                    )
         if not raw:
-            raise RuntimeError(f"No bin files found under {bin_dir}")
+            raise RuntimeError(f"No bin files found under {self.dir_data}")
+
+        def layout(out: str, path: str) -> dict:
+            head, _, rec = _bin_layout(path)
+            self._out_variable_names[out] = head["variables"]
+            self._out_max_shape[out] = rec["data"].shape[:0:-1]  # nx1, nx2, nx3
+            c = int(head.get("coarsening factor", 1))
+            self._out_nb[out] = tuple(n // c for n in self.N_B)
+            return head
 
         new_cache = {}
         for out, files in raw.items():
@@ -694,20 +794,15 @@ class AthkScraper(AthdfScraper):
             fns: dict[int, str] = {}
             times: dict[int, float] = {}
             mtimes: dict[int, float] = {}
-            for i, (_num, name, path, mtime, size) in enumerate(files):
+            for i, (_num, key, path, mtime, size) in enumerate(files):
                 is_last = i == len(files) - 1
-                c = cached.get(name)
+                c = cached.get(key)
                 # the newest dump may still be written: always read it live
                 if not is_last and c is not None and int(c[0]) == int(mtime) and c[1] == size:
                     time_val, cycle = c[2], c[3]
                 else:
                     try:
-                        if is_last:
-                            head, _, rec = _bin_layout(path)
-                            self._out_variable_names[out] = head["variables"]
-                            self._out_max_shape[out] = rec["data"].shape[:0:-1]  # nx1, nx2, nx3
-                        else:
-                            head, _ = _bin_head(path)
+                        head = layout(out, path) if is_last else _bin_head(path)[0]
                         time_val, cycle = float(head["time"]), int(head["cycle"])
                     except (OSError, ValueError, KeyError):
                         if not is_last:
@@ -717,17 +812,15 @@ class AthkScraper(AthdfScraper):
                                 stacklevel=2,
                             )
                         continue
-                new_cache[name] = [mtime, size, time_val, cycle]
-                # two files of one cycle (stale dump of an abandoned branch): newer wins
+                new_cache[key] = [mtime, size, time_val, cycle]
+                # two files of one cycle (restart overlap, abandoned branch): newer wins
                 if cycle in fns and mtimes[cycle] > mtime:
                     continue
                 fns[cycle], times[cycle], mtimes[cycle] = path, time_val, mtime
             if not fns:
                 continue
             if out not in self._out_max_shape:  # newest dump unreadable: ask the one before
-                head, _, rec = _bin_layout(fns[max(fns)])
-                self._out_variable_names[out] = head["variables"]
-                self._out_max_shape[out] = rec["data"].shape[:0:-1]
+                layout(out, fns[max(fns)])
             iters_sorted = sorted(fns)
             self._fns[out] = fns
             self._times[out] = times
@@ -735,28 +828,30 @@ class AthkScraper(AthdfScraper):
             self._times_arr[out] = np.array([times[it] for it in iters_sorted], dtype=np.float64)
 
         if not self._fns:
-            raise RuntimeError(f"No readable bin files found under {bin_dir}")
+            raise RuntimeError(f"No readable bin files found under {self.dir_data}")
         self._save_cache({"version": _CACHE_VERSION, "athk": new_cache})
 
     def _parse_to_var_key(self) -> dict:
         var_map = {}
-        for out in self._fns:
-            dim_xyz = self._out_max_shape[out]
+        # outputs with fewer cells per block come last and so win a shared key:
+        # a coarsened 3D dump is the default over the full-resolution one
+        for out in sorted(self._fns, key=lambda o: (-int(np.prod(self._out_max_shape[o])), o)):
+            dim_xyz, nb = self._out_max_shape[out], self._out_nb[out]
             # ghost_zones = true adds nghost cells per side, except along a slice
-            extra = {d - n for d, n in zip(dim_xyz, self.N_B, strict=True) if d > 1}
+            extra = {d - n for d, n in zip(dim_xyz, nb, strict=True) if d > 1}
             if len(extra) != 1 or min(extra) < 0 or min(extra) % 2:
                 warnings.warn(
                     f"Output {out!r} writes {dim_xyz} cells per block, which does not fit "
-                    f"the meshblock size {self.N_B}; skipping.",
+                    f"the meshblock size {nb}; skipping.",
                     RuntimeWarning,
                     stacklevel=2,
                 )
                 continue
             slicing = tuple(f"x{ix + 1}" for ix in range(3) if dim_xyz[ix] > 1)
-            have_ghosts, dg = self._get_ghosts(dim_xyz, self.N_B)
+            have_ghosts, dg = self._get_ghosts(dim_xyz, nb)
             self._out_ng[out] = (dim_xyz, dg)
             for var_index, var in enumerate(self._out_variable_names[out]):
-                var_map[(var, slicing, have_ghosts)] = (out, var_index, dg, None)
+                self._register(var_map, var, slicing, have_ghosts, (out, var_index, dg, None))
         return var_map
 
     def _blocks(self, out: str, iterate: int) -> np.ndarray:
@@ -794,9 +889,10 @@ class AthkScraper(AthdfScraper):
         iterate: int = 0,
         with_ghosts: bool = False,
         strip_dg: int = 0,
+        out: str | None = None,
     ) -> np.ndarray:
         """Extract field data for a variable at a given iteration, as (n_mb, n_a, n_b)."""
-        sampling, (out, var_index, _, _) = self._parse_var_info(var, sampling, with_ghosts)
+        sampling, (out, var_index, _, _) = self._parse_var_info(var, sampling, with_ghosts, out)
         field = self._blocks(out, iterate)["data"][:, var_index].transpose(0, 3, 2, 1)
         sliced = tuple(ax for ax in (1, 2, 3) if field.shape[ax] == 1)
         field = field.squeeze(axis=sliced)
@@ -816,8 +912,8 @@ class AthkScraper(AthdfScraper):
         strip_dg: int = 0,
     ) -> tuple:
         """Extract grid coordinates and field data together (one cached file read)."""
-        sampling, _ = self._parse_var_info(var, sampling, with_ghosts)
+        sampling, _ = self._parse_var_info(var, sampling, with_ghosts, out)
         return (
             self.get_grid(out, sampling, iterate, strip_dg),
-            self.get_var(var, sampling, iterate, with_ghosts, strip_dg),
+            self.get_var(var, sampling, iterate, with_ghosts, strip_dg, out),
         )

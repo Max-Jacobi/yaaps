@@ -6,11 +6,9 @@ for loading and interacting with simulation output data, including
 parameter files, history files, waveform data, tracer particles, and 2D plots.
 """
 
-import glob
 import json
 import os
 import re
-import tempfile
 from collections.abc import Iterable
 from functools import lru_cache
 
@@ -73,7 +71,12 @@ class Simulation:
     name: str
     md: dict
 
-    def __init__(self, path: str, input_path: str | None = None):
+    def __init__(
+        self,
+        path: str,
+        input_path: str | None = None,
+        parent: str | list[str] | None = None,
+    ):
         self.path = os.path.abspath(path)
         path_split = path.split("/")
         if (("output-" in path_split[-1]) or ("combine" in path_split[-1])) and len(path_split) > 1:
@@ -117,6 +120,15 @@ class Simulation:
                 with open(md_path) as f:
                     self.md = json.load(f)
 
+        # a run branched off another one (restarted from its checkpoint into a
+        # new directory) continues the parent's output
+        parent = parent or self.md.get("parent")
+        parents = [parent] if isinstance(parent, str) else list(parent or ())
+        self._parent_dirs = [
+            d for p in parents for d in find_restart_dirs(os.path.join(self.path, p))
+        ]
+        self._restart_dirs = self._parent_dirs + self._restart_dirs
+
         # AthenaK names its output files after job/basename
         self.code = "athk" if "basename" in self.input["job"] else "gra"
 
@@ -159,7 +171,7 @@ class Simulation:
             sorted by iteration or time to remove duplicate entries.
         """
         if self.code == "athk":
-            return _load_hst_athk(self.path, self.problem_id)
+            return _load_hst_athk(self._restart_dirs, self.problem_id)
         return _straighten(
             _load_ascii_multi(self.path, f"{self.problem_id}.hst", 2, hst, self._restart_dirs)
         )
@@ -208,6 +220,35 @@ class Simulation:
         filename = f"{self.problem_id}.horizon_summary_{index}.txt"
         return _load_ascii_multi(self.path, filename, 1, _read_ascii, self._restart_dirs)
 
+    def psi4(self, radius: float, l: int = 2, m: int = 2) -> tuple:  # noqa: E741
+        """Return ``(t, r * Psi4)`` of one mode, see :func:`yaaps.waveform.psi4`."""
+        from .waveform import psi4  # waveform, pdf and surface import this module
+
+        return psi4(self, radius, l, m)
+
+    def strain(self, radius: float, l: int = 2, m: int = 2, mass=None, f0=None) -> dict:  # noqa: E741
+        """Return the strain of one mode, see :func:`yaaps.waveform.get_strain`."""
+        from .waveform import get_strain
+
+        return get_strain(self, radius, l, m, mass, f0)
+
+    def surfaces(self, radius: float | None = None, i_radius: int = 0, **kwargs):
+        """Return the spherical-surface data, see :func:`yaaps.surface.surfaces`."""
+        from .surface import surfaces
+
+        return surfaces(self, radius=radius, i_radius=i_radius, **kwargs)
+
+    def pdf(self, id: str | None = None):
+        """
+        Get an AthenaK pdf (histogram) output, see :class:`yaaps.pdf.Pdf`.
+
+        Args:
+            id: The output's parfile ``id``; may be omitted if the run has one pdf output.
+        """
+        from .pdf import Pdf  # imports plot2D, like this module: keep it lazy
+
+        return Pdf(self, id)
+
     @property
     @lru_cache  # noqa: B019 -- intentional cache on long-lived Simulation instance
     def scrape(self) -> AthdfScraper:
@@ -222,7 +263,12 @@ class Simulation:
         n_mb_x2 = self.input["meshblock/nx2"]
         n_mb_x3 = self.input["meshblock/nx3"]
         scraper = AthkScraper if self.code == "athk" else AthdfScraper
-        return scraper(self.path, N_B=(n_mb_x1, n_mb_x2, n_mb_x3), source_dirs=self._restart_dirs)
+        return scraper(
+            self.path,
+            N_B=(n_mb_x1, n_mb_x2, n_mb_x3),
+            source_dirs=self._restart_dirs,
+            n_parent=len(self._parent_dirs),
+        )
 
     @lru_cache  # noqa: B019 -- intentional cache on long-lived Simulation instance
     def available(self, var: str) -> list:
@@ -328,9 +374,11 @@ def _input_from_output(dirs: list[str]) -> Input:
 
     Tries, in this order: the parameter file embedded in an AthenaK .bin
     dump (complete), the mesh description of a GRAthena++ .athdf dump (job,
-    mesh and meshblock only), and the name of a history file (job only).
+    mesh and meshblock only), and the name of a history file (job only). A
+    directory holding only waveform files is named after itself.
     """
     hst_files = []
+    waves = None
     for d in dirs:
         try:
             bins = os.listdir(os.path.join(d, "bin"))
@@ -344,6 +392,10 @@ def _input_from_output(dirs: list[str]) -> Input:
                 return Input.from_lines(athdf_parfile(os.path.join(d, name)))
             if name.endswith(".hst"):
                 hst_files.append(os.path.join(d, name))
+            if name == "waveforms":  # AthenaK
+                waves = ("basename", d)
+            elif name.startswith("wave_") and name.endswith(".txt"):  # GRAthena++
+                waves = waves or ("problem_id", d)
     for fn in hst_files:
         with open(fn) as f:
             athk = not f.readline().startswith("# GR-Athena++")
@@ -352,6 +404,10 @@ def _input_from_output(dirs: list[str]) -> Input:
         if athk:
             return Input.from_lines(["<job>", f"basename = {name.split('.')[0]}"])
         return Input.from_lines(["<job>", f"problem_id = {name[: -len('.hst')]}"])
+    if waves:
+        key, d = waves
+        run = os.path.dirname(d) if os.path.basename(d).startswith("output-") else d
+        return Input.from_lines(["<job>", f"{key} = {os.path.basename(run)}"])
     raise FileNotFoundError(f"Found neither a parameter file nor output files under {dirs}")
 
 
@@ -366,24 +422,21 @@ def _load_ascii_multi(
     Load an ASCII data file that may be split across restart directories.
 
     Finds `filename` in each of `restart_dirs` (ascending order; computed via
-    `find_restart_dirs(path)` if not given) and, if more than one is found,
-    concatenates them into a single temporary file (keeping only the first
-    file's header) before parsing - mirroring the historical external
-    `combine` script's ascii-append behavior, but without writing anything
-    into the simulation directory itself.
+    `find_restart_dirs(path)` if not given), parses every copy and joins them
+    with `_merge_by_name`: a later segment replaces the rows of the earlier
+    ones from its first time on, and columns are matched by name.
 
     Args:
         path: Simulation directory (top-level, single restart, or already
             combined - `find_restart_dirs` figures out which).
         filename: Exact filename to look for in each restart directory.
-        header_lines: Number of leading header lines to keep only from the
-            first file found (dropped from subsequent files).
+        header_lines: Unused, kept for existing callers.
         loader: Callable taking a file path and returning the parsed dict.
         restart_dirs: Pre-computed `find_restart_dirs(path)` result, to avoid
             re-scanning `path` for output-* subdirectories on every call.
 
     Returns:
-        The result of `loader` applied to the (possibly concatenated) data.
+        The result of `loader`, joined over the segments.
 
     Raises:
         FileNotFoundError: If `filename` isn't found in any restart directory.
@@ -394,35 +447,16 @@ def _load_ascii_multi(
         # for a plain flat output directory (no extra filesystem calls).
         return loader(os.path.join(dirs[0], filename))
 
-    # Try to open each candidate directly rather than stat-ing first then
-    # opening (halves round trips when most/all restarts have the file).
-    found = []
+    # open each candidate directly rather than stat-ing first
+    parts = []
     for d in dirs:
-        candidate = os.path.join(d, filename)
         try:
-            with open(candidate) as f:
-                found.append((candidate, f.readlines()))
+            parts.append(loader(os.path.join(d, filename)))
         except FileNotFoundError:
             continue
-
-    if not found:
+    if not parts:
         raise FileNotFoundError(f"No file named {filename!r} found under {path!r}")
-    if len(found) == 1:
-        return loader(found[0][0])
-
-    if any(lines[:header_lines] != found[0][1][:header_lines] for _, lines in found):
-        # the column layout changed between restarts (new code version):
-        # parse each file with its own header and join columns by name
-        return _merge_by_name([loader(fn) for fn, _ in found])
-
-    fd, tmp_path = tempfile.mkstemp(suffix=f"_{filename}")
-    try:
-        with os.fdopen(fd, "w") as out_f:
-            for i, (_, lines) in enumerate(found):
-                out_f.writelines(lines if i == 0 else lines[header_lines:])
-        return loader(tmp_path)
-    finally:
-        os.remove(tmp_path)
+    return parts[0] if len(parts) == 1 else _merge_by_name(parts)
 
 
 def _read_hst_athk(path: str) -> dict:
@@ -447,25 +481,27 @@ def _read_hst_athk(path: str) -> dict:
     return _straighten(dict(zip(names, data, strict=True)))
 
 
-def _load_hst_athk(path: str, basename: str) -> dict:
+def _load_hst_athk(dirs: list[str], basename: str) -> dict:
     """Load all ``<basename>.*.hst`` files of an AthenaK run and merge their columns."""
-    pattern = os.path.join(glob.escape(path), f"{glob.escape(basename)}.*hst")
+    names = {
+        n for d in dirs for n in os.listdir(d) if n.startswith(f"{basename}.") and n[-4:] == ".hst"
+    }
     merged: dict = {}
-    for fn in sorted(glob.glob(pattern)):
-        part = _read_hst_athk(fn)
+    for fn in sorted(names):
+        part = _load_ascii_multi(dirs[-1], fn, 2, _read_hst_athk, dirs)
         if not merged:
             merged = part
             continue
         # the files are written together, but the last row of one may be missing
         _, im, ip = np.intersect1d(merged["time"], part["time"], return_indices=True)
         merged = {k: v[im] for k, v in merged.items()}
-        physics = os.path.basename(fn)[len(basename) + 1 : -len(".hst")]
+        physics = fn[len(basename) + 1 : -len(".hst")]
         for k, v in part.items():
             if k in ("time", "dt"):
                 continue
             merged[f"{physics}.{k}" if k in merged else k] = v[ip]
     if not merged:
-        raise FileNotFoundError(f"No history file {basename}.*.hst found under {path!r}")
+        raise FileNotFoundError(f"No history file {basename}.*.hst found under {dirs}")
     return merged
 
 
@@ -473,9 +509,8 @@ def _merge_by_name(parts: list) -> dict:
     """
     Join per-restart data dicts whose columns differ, matching columns by name.
 
-    A later restart replaces the rows of earlier ones from its first time on
-    (as the concatenated-file path does); columns missing from a restart are
-    NaN there.
+    A later restart replaces the rows of earlier ones from its first time on;
+    columns missing from a restart are NaN there.
     """
     names = list(dict.fromkeys(k for part in parts for k in part))
     merged = {k: np.empty(0) for k in names}

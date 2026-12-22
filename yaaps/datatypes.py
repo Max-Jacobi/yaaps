@@ -2,15 +2,16 @@
 Data types module for mesh-based simulation data.
 
 This module provides abstract and concrete classes for loading and
-interpolating simulation data from GRAthena++ output files. It supports
-native (directly stored) variables, derived (computed) quantities,
-and vector field data.
+interpolating simulation data from GRAthena++ and AthenaK output files. It
+supports native (directly stored) variables, derived (computed) quantities,
+vector field data, and planes cut through 3D dumps.
 """
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from functools import lru_cache
+from functools import lru_cache, partial
 from inspect import signature
+from itertools import product
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -20,11 +21,12 @@ if TYPE_CHECKING:
     from .simulation import Simulation
     from .tree import BlockTree
 
-Sampling = tuple[str, str] | str
+Sampling = tuple[str, ...] | str
 """Type alias for coordinate sampling specification.
 
 Can be either a tuple of coordinate names like ('x1v', 'x2v') or
 a shorthand string like 'xy' which gets converted automatically.
+Three entries, ('x1v', 'x2v', 'x3v') or 'xyz', select a 3D dump.
 """
 
 
@@ -49,7 +51,7 @@ class MeshData(ABC):
 
     sim: "Simulation"
     var: str
-    sampling: tuple[str, str]
+    sampling: tuple[str, ...]
     iter_range: np.ndarray
     time_range: np.ndarray
 
@@ -70,7 +72,7 @@ class MeshData(ABC):
         self.sim = sim
         if isinstance(sampling, str):
             _conv = dict(x="x1v", y="x2v", z="x3v")
-            self.sampling = (_conv[sampling[0]], _conv[sampling[1]])
+            self.sampling = tuple(_conv[c] for c in sampling)
         else:
             self.sampling = sampling
         self.var = var
@@ -102,15 +104,31 @@ class MeshData(ABC):
         Interpolate data at given points and time.
 
         Args:
-            points: (N, 2) array of points to interpolate at.
+            points: (N, 2) array of points to interpolate at, (..., 3) for
+                3D data.
             time: Simulation time to load data at.
             method: Interpolation method, one of 'nearest', 'linear',
-                'slinear', 'cubic', 'quintic', 'pchip'.
+                'slinear', 'cubic', 'quintic', 'pchip'. 3D data is
+                interpolated linearly only.
 
         Returns:
             (N,) array of interpolated data values. Points outside the
             domain are set to NaN.
         """
+        if len(self.sampling) == 3:
+            # one path for 3D: ghost zones in the file are dropped and built
+            # from the neighbouring blocks, only for the blocks that are hit
+            # ponytail: linear only, a higher order needs ng > 1 in BlockTree.interp.
+            # The whole variable is loaded (n_mb * N^3 * 8 bytes) although a plane
+            # hits few blocks: read only the located blocks from the memory-mapped
+            # dump if 3D outputs outgrow the memory
+            if method != "linear":
+                raise ValueError(f"3D data is interpolated linearly, not with {method!r}")
+            _, block_data, time = self.load_data(time)
+            tree = self.tree(time)
+            assert tree is not None  # Native and Derived have one for every 3D dump
+            return tree.interp(block_data, points)
+
         points = np.atleast_2d(points)
         point_shape = points.shape[:-1]
         assert points.shape[-1] == 2
@@ -179,6 +197,9 @@ class Native(MeshData):
         sim: The Simulation object to load data from.
         var: Variable name to load (can be an alias).
         sampling: Coordinate sampling specification, e.g., ('x1v', 'x2v') or 'xy'.
+        out: Name of the output to read from, for a variable that several
+            outputs hold on the same sampling (an AthenaK output `id`, a
+            GRAthena++ "outN"). By default the scraper picks one.
 
     Attributes:
         sim: Reference to the parent Simulation object.
@@ -194,12 +215,17 @@ class Native(MeshData):
         sim: "Simulation",
         var: str,
         sampling: Sampling = ("x1v", "x2v"),
+        out: str | None = None,
     ):
         super().__init__(sim, var, sampling)
         self.var, self.ghosts = sim.complete_var(var, self.sampling)
+        self.out = out
+        if out is not None:
+            self.ghosts = bool(sim.scrape.get_var_info(self.var, self.sampling, out=out)[2])
 
-        self.iter_range = sim.scrape.get_available_iters(self.var, self.sampling, self.ghosts)
-        self.time_range = sim.scrape.get_available_times(self.var, self.sampling, self.ghosts)
+        key = (self.var, self.sampling, self.ghosts, out)
+        self.iter_range = sim.scrape.get_available_iters(*key)
+        self.time_range = sim.scrape.get_available_times(*key)
 
     @lru_cache(maxsize=1)  # noqa: B019 -- intentional per-instance cache of the last loaded snapshot
     def load_data(self, time: float, strip_ghosts: bool = True) -> tuple:
@@ -217,9 +243,9 @@ class Native(MeshData):
             - data: NumPy array of variable values
             - actual_time: The actual simulation time of the loaded snapshot
         """
-        it = self.sim.scrape.get_iter_from_time(self.var, self.sampling, time, self.ghosts)
-
-        out, _, dg, _ = self.sim.scrape.get_var_info(self.var, self.sampling, self.ghosts)
+        scrape = self.sim.scrape
+        it = scrape.get_iter_from_time(self.var, self.sampling, time, self.ghosts, self.out)
+        out, _, dg, _ = scrape.get_var_info(self.var, self.sampling, self.ghosts, self.out)
 
         if strip_ghosts:
             strip_dg = dg
@@ -235,12 +261,17 @@ class Native(MeshData):
         return xyz, data, time
 
     def tree(self, time: float) -> "BlockTree | None":
-        """Return the neighbour tree if this variable was dumped without ghost zones."""
-        out, _, dg, _ = self.sim.scrape.get_var_info(self.var, self.sampling, self.ghosts)
-        if dg:
+        """
+        Return the neighbour tree if this variable was dumped without ghost zones.
+
+        3D data always gets one: its interpolation does not use file ghosts.
+        """
+        scrape = self.sim.scrape
+        out, _, dg, _ = scrape.get_var_info(self.var, self.sampling, self.ghosts, self.out)
+        if dg and len(self.sampling) == 2:
             return None
-        it = self.sim.scrape.get_iter_from_time(self.var, self.sampling, time, self.ghosts)
-        return self.sim.scrape.get_tree(out, tuple(self.sampling), it)
+        it = scrape.get_iter_from_time(self.var, self.sampling, time, self.ghosts, self.out)
+        return scrape.get_tree(out, tuple(self.sampling), it)
 
     def __repr__(self):
         return f"<Native({self.var})>"
@@ -261,6 +292,7 @@ class Derived(MeshData):
             dependent variables. Can optionally accept 'xyz', 'time', and
             'sampling' keyword arguments.
         sampling: Coordinate sampling specification, e.g., ('x1v', 'x2v').
+        out: Name of the output to read the dependencies from, see `Native`.
 
     Attributes:
         sim: Reference to the parent Simulation object.
@@ -280,10 +312,11 @@ class Derived(MeshData):
         depends: tuple[str, ...],
         definition: Callable,
         sampling: Sampling = ("x1v", "x2v"),
+        out: str | None = None,
     ):
         super().__init__(sim, var, sampling)
 
-        self.depends = tuple(Native(sim, dep, sampling) for dep in depends)
+        self.depends = tuple(Native(sim, dep, sampling, out) for dep in depends)
         self.definition = definition
         self.signature = signature(self.definition)
 
@@ -494,3 +527,162 @@ class Vector(MeshData):
         """
         vx, vy, vz = (Native(sim, v, sampling) for v in vars)
         return cls((vx, vy, vz))
+
+
+def plane_frame(normal=(0, 0, 1), up=None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Return the unit vectors ``(n, eu, ev)`` of a plane with the given normal.
+
+    ``ev`` is `up` with its part along the normal removed and ``eu`` lies
+    along ``ev x n``. ``eu`` is flipped if its largest component would be
+    negative, so that u runs with a coordinate rather than against it: the
+    planes x = 0, y = 0 and z = 0 get (u, v) = (y, z), (x, z) and (x, y).
+    `up` defaults to z, or to y for a normal that is closest to the z axis.
+    """
+    n = np.asarray(normal, dtype=float)
+    n = n / np.linalg.norm(n)
+    if up is None:
+        up = (0, 1, 0) if np.argmax(np.abs(n)) == 2 else (0, 0, 1)
+    ev = np.asarray(up, dtype=float) - np.dot(up, n) * n
+    if np.linalg.norm(ev) < 1e-12:
+        raise ValueError(f"up = {up} is parallel to the normal {normal}")
+    ev /= np.linalg.norm(ev)
+    eu = np.cross(ev, n)
+    if eu[np.argmax(np.abs(eu))] < 0:
+        eu = -eu
+    for e in (eu, ev):
+        e[np.abs(e) < 1e-12] = 0.0  # roundoff, so that a coordinate axis is exactly one
+    return n, eu, ev
+
+
+def _project(weights, *fields):
+    """Weighted sum of fields: a vector's component along a fixed direction."""
+    return sum(w * f for w, f in zip(weights, fields, strict=True))
+
+
+class Plane(MeshData):
+    """
+    A plane cut through 3D data, with any orientation.
+
+    It looks like 2D data to the plot classes: `interp` takes in-plane points
+    (u, v), and `load_data` returns the plane sampled on a regular grid as a
+    single block. A point of the plane is ``(origin . n) n + u eu + v ev``
+    with the frame of :func:`plane_frame`, so that u and v are true
+    coordinates when the normal is a coordinate axis.
+
+    Args:
+        src: 3D data (sampling ``"xyz"``), a `Native` or a `Derived`. A
+            `Derived` is evaluated on the 3D blocks and then interpolated.
+        normal: Normal vector of the plane.
+        origin: A point of the plane.
+        up: Direction that points upwards in the plot, see :func:`plane_frame`.
+        extent: ``(umin, umax, vmin, vmax)`` of the image `load_data` returns.
+            Default: the whole domain.
+        resolution: Pixels of that image per direction, an int or ``(nu, nv)``.
+
+    Attributes:
+        sampling: The two coordinates of the plane, e.g. ``('x1v', 'x3v')``,
+            if u and v are coordinates, else ``('x1v', 'x2v')``.
+        normal, eu, ev: Unit vectors of the plane.
+    """
+
+    def __init__(
+        self,
+        src: MeshData,
+        normal=(0, 0, 1),
+        origin=(0, 0, 0),
+        up=None,
+        extent: tuple[float, float, float, float] | None = None,
+        resolution: int | tuple[int, int] = 512,
+    ):
+        if len(src.sampling) != 3:
+            raise ValueError(f"Plane needs 3D data, {src!r} is sampled on {src.sampling}")
+        self.src = src
+        self.sim, self.var = src.sim, src.var
+        self.iter_range, self.time_range = src.iter_range, src.time_range
+        self.normal, self.eu, self.ev = plane_frame(normal, up)
+        self.base = np.dot(origin, self.normal) * self.normal
+        # u and v are coordinates if eu and ev are (positive) coordinate axes
+        self.sampling = ("x1v", "x2v")
+        self.axis_names = ("u", "v")  # what plots label the axes with
+        if all(np.count_nonzero(e) == 1 and e.max() > 0 for e in (self.eu, self.ev)):
+            self.sampling = tuple(f"x{np.argmax(e) + 1}v" for e in (self.eu, self.ev))
+            self.axis_names = self.sampling
+        if extent is None:
+            # the box around the domain's corners, seen in the plane
+            inp = self.sim.input
+            corners = np.array(
+                list(product(*((inp[f"mesh/x{d}min"], inp[f"mesh/x{d}max"]) for d in (1, 2, 3))))
+            )
+            u, v = (corners - self.base) @ self.eu, (corners - self.base) @ self.ev
+            extent = (u.min(), u.max(), v.min(), v.max())
+        u0, u1, v0, v1 = (float(x) for x in extent)
+        self.extent = (u0, u1, v0, v1)
+        nu, nv = (int(n) for n in np.broadcast_to(resolution, 2))
+        self.resolution = (nu, nv)
+
+    def interp(self, points: np.ndarray, time: float, method: str = "linear") -> np.ndarray:
+        """Interpolate at in-plane points (..., 2) holding (u, v)."""
+        points = np.asarray(points, dtype=float)
+        xyz = self.base + points[..., :1] * self.eu + points[..., 1:] * self.ev
+        return self.src.interp(xyz, time, method)
+
+    @lru_cache(maxsize=1)  # noqa: B019 -- intentional per-instance cache of the last rendered plane
+    def load_data(self, time: float) -> tuple:
+        """
+        Return the plane at `time` as one block of pixels.
+
+        Returns:
+            ``((u[None], v[None]), image[None], actual_time)`` with the pixel
+            centres u, v and the image of shape (nu, nv).
+        """
+        (nu, nv), (u0, u1, v0, v1) = self.resolution, self.extent
+        u = u0 + (np.arange(nu) + 0.5) * (u1 - u0) / nu
+        v = v0 + (np.arange(nv) + 0.5) * (v1 - v0) / nv
+        image = self.interp(np.stack(np.meshgrid(u, v, indexing="ij"), axis=-1), time)
+        return (u[None], v[None]), image[None], self.src.load_data(time)[2]
+
+    def __repr__(self):
+        return f"<Plane({self.src!r}, normal={self.normal.tolist()})>"
+
+    @classmethod
+    def vector(
+        cls, sim: "Simulation", vars: tuple[str, str, str], out: str | None = None, **geometry
+    ) -> "Vector":
+        """
+        Return the in-plane part of a 3D vector field, for quiver and stream plots.
+
+        Args:
+            sim: The Simulation object to load data from.
+            vars: Names of the x, y and z components.
+            out: Name of the output to read from, see `Native`.
+            **geometry: The arguments of `Plane` after `src`.
+
+        Returns:
+            A `Vector` whose two components are those along `eu` and `ev`.
+        """
+        _, eu, ev = plane_frame(geometry.get("normal", (0, 0, 1)), geometry.get("up"))
+        srcs: list[Derived] = []
+        for e in (eu, ev):
+            # a component that does not enter (coordinate planes) is not loaded
+            used = [(w, var) for w, var in zip(e.tolist(), vars, strict=True) if w]
+            src = Derived(
+                sim,
+                ",".join(vars),
+                tuple(var for _, var in used),
+                partial(_project, [w for w, _ in used]),
+                "xyz",
+                out,
+            )
+            # both components read the same fields: share the loaders and their cache
+            loaded = {dep.var: dep for other in srcs for dep in other.depends}
+            src.depends = tuple(loaded.get(dep.var, dep) for dep in src.depends)
+            srcs.append(src)
+        planes = [cls(src, **geometry) for src in srcs]
+        # Vector picks its two components by the numbers in the sampling
+        comps = [planes[0]] * 3
+        for plane, s in zip(planes, planes[0].sampling, strict=True):
+            comps[int(s[1]) - 1] = plane
+        vec = Vector((comps[0], comps[1], comps[2]))
+        vec.var = ",".join(vars)
+        return vec

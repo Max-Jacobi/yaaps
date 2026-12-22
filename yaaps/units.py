@@ -127,6 +127,9 @@ class UnitConverter:
         coord_unit = r" [km]"
         for coord in ("x1v", "x2v", "x3v", "x1f", "x2f", "x3f"):
             self._conversions[coord] = (coord_scale, coord_unit)
+        # in-plane coordinates of a tilted Plane; a pattern, so that only the
+        # exact names match and not every variable ending in u or v
+        self._conversions[re.compile(r"[uv]$")] = (coord_scale, coord_unit)
 
     def get_conversion(self, field_name: str) -> tuple[float, str]:
         """
@@ -281,6 +284,12 @@ class FieldLabels:
             "alpha-min": r"$\alpha_{\min}$",
             "m-ej-geod": r"$M_{\mathrm{ej}}^{\mathrm{geod}}$",
             "m-ej-bern": r"$M_{\mathrm{ej}}^{\mathrm{bern}}$",
+            # angles of spherical surfaces
+            "theta": r"$\theta$",
+            # in-plane coordinates of a tilted yaaps.datatypes.Plane
+            "u": r"$u$",
+            "v": r"$v$",
+            "phi": r"$\phi$",
         }
 
     def get_label(self, field_name: str) -> str:

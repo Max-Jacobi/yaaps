@@ -153,7 +153,7 @@ The axes aspect ratio is set to `'equal'` automatically and axis labels are appl
 Colour plot for a native (directly stored) variable. Convenience subclass of `ColorPlot`.
 
 ```python
-NativeColorPlot(sim, var, sampling=('x1v', 'x2v'), t_merg_offset=True, **kwargs)
+NativeColorPlot(sim, var, sampling=('x1v', 'x2v'), t_merg_offset=True, plane=None, out=None, **kwargs)
 ```
 
 | Parameter | Type | Default | Description |
@@ -162,6 +162,8 @@ NativeColorPlot(sim, var, sampling=('x1v', 'x2v'), t_merg_offset=True, **kwargs)
 | `var` | `str` | — | Variable name or alias (e.g., `"rho"`). |
 | `sampling` | `Sampling` | `('x1v', 'x2v')` | Coordinate sampling. |
 | `t_merg_offset` | `bool` | `True` | If `True` and `sim.md["t_merg"]` exists, subtract it from displayed times. |
+| `plane` | `dict \| None` | `None` | Plot a plane through the variable's 3D dump instead of a slice dump: a dict of [`Plane`](datatypes.md#class-plane) arguments (`normal`, `origin`, `up`, `extent`, `resolution`). `sampling` is ignored then. `DerivedColorPlot`, `NativeContourPlot` and `DerivedContourPlot` take it too. |
+| `out` | `str \| None` | `None` | Output to read from, if several hold the variable (see [Simulation](simulation.md)). |
 
 **Example**
 

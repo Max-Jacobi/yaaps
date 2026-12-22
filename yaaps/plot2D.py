@@ -24,7 +24,7 @@ from mpl_toolkits.axes_grid1.axes_divider import make_axes_locatable
 from scipy.interpolate import griddata
 from tqdm import tqdm
 
-from .datatypes import Derived, MeshData, Native, Sampling, Vector
+from .datatypes import Derived, MeshData, Native, Plane, Sampling, Vector
 from .decorations import update_color_kwargs
 from .plot_formatter import PlotFormatter, PlotFormatterBase, PlotMode
 
@@ -82,6 +82,16 @@ def interpolate_octree_to_grid(
     )
     grid_data = grid_data.reshape(len(grid_xyz[0]), len(grid_xyz[1]))
     return grid_data
+
+
+def _cut(sampling: Sampling, plane: dict | None) -> Sampling:
+    """Sampling to load: the 3D dump if the plot is a plane through it."""
+    return sampling if plane is None else "xyz"
+
+
+def _on_plane(data: MeshData, plane: dict | None, **override) -> MeshData:
+    """Cut 3D data with the plane given as a dict of `Plane` arguments, if any."""
+    return data if plane is None else Plane(data, **{**plane, **override})
 
 
 class Plot(ABC):
@@ -360,8 +370,10 @@ class ColorPlot[DataType: MeshData](Plot, ABC):
             self.mb_plot = None
 
         # Set axis labels using formatter
-        x_label = self.formatter.format_axis_label(self.data.sampling[0])
-        y_label = self.formatter.format_axis_label(self.data.sampling[1])
+        # a tilted Plane has in-plane coordinates u and v, not two of x, y, z
+        names = getattr(self.data, "axis_names", self.data.sampling)
+        x_label = self.formatter.format_axis_label(names[0])
+        y_label = self.formatter.format_axis_label(names[1])
         self.ax.set_xlabel(x_label)
         self.ax.set_ylabel(y_label)
         self.ax.set_aspect("equal")
@@ -369,7 +381,6 @@ class ColorPlot[DataType: MeshData](Plot, ABC):
         self.func = func
         self.kwargs = kwargs
         self.ims = []
-        return self.ims
 
     def plot(self, time: float) -> list[Artist]:
         """
@@ -538,11 +549,20 @@ class NativeColorPlot(ColorPlot[Native]):
         sampling: Coordinate sampling, e.g., ('x1v', 'x2v') or 'xy'.
         formatter: PlotFormatterBase instance or str for label formatting. If None,
             uses a default PlotFormatter in "raw" mode.
+        plane: Plot a plane through the variable's 3D dump instead of a slice
+            dump: a dict of :class:`~yaaps.datatypes.Plane` arguments
+            (``normal``, ``origin``, ``up``, ``extent``, ``resolution``).
+            `sampling` is ignored then. The contour and Derived variants
+            take the same argument.
+        out: Name of the output to read, if several hold the variable.
         **kwargs: Additional arguments passed to ColorPlot.
 
     Example:
         >>> plot = NativeColorPlot(sim, var="rho", sampling="xy")
         >>> plot.plot(time=100.0)
+        >>> # a tilted plane through the 3D data, 60 code units across
+        >>> plane = dict(normal=(1, 0, 1), extent=(-30, 30, -30, 30))
+        >>> NativeColorPlot(sim, var="rho", plane=plane).plot(time=100.0)
         >>> # With paper-ready formatting:
         >>> from yaaps.plot_formatter import PlotFormatter
         >>> formatter = PlotFormatter(mode="paper")
@@ -555,9 +575,11 @@ class NativeColorPlot(ColorPlot[Native]):
         var: str,
         sampling: Sampling = ("x1v", "x2v"),
         t_merg_offset: bool = True,
+        plane: dict | None = None,
+        out: str | None = None,
         **kwargs,
     ):
-        data = Native(sim, var, sampling)
+        data = _on_plane(Native(sim, var, _cut(sampling, plane), out), plane)
         if "t_merg" in sim.md and t_merg_offset:
             self.t_off = sim.md["t_merg"]
         super().__init__(data=data, **kwargs)
@@ -594,9 +616,12 @@ class DerivedColorPlot(ColorPlot[Derived]):
         definition: Callable,
         sampling: Sampling = ("x1v", "x2v"),
         t_merg_offset: bool = True,
+        plane: dict | None = None,
+        out: str | None = None,
         **kwargs,
     ):
-        data = Derived(sim, var, depends, definition, sampling)
+        data = Derived(sim, var, depends, definition, _cut(sampling, plane), out)
+        data = _on_plane(data, plane)
         if "t_merg" in sim.md and t_merg_offset:
             self.t_off = sim.md["t_merg"]
         super().__init__(data=data, **kwargs)
@@ -1175,8 +1200,7 @@ class ContourPlot[DataType: MeshData](Plot, ABC):
         """Remove all contour artists from the axes."""
         if self.contours is None:
             return
-        for coll in self.contours.collections:
-            coll.remove()
+        self.contours.remove()
         self.contours = None
 
     def plot(self, time: float) -> list[Artist]:
@@ -1248,9 +1272,12 @@ class NativeContourPlot(ContourPlot[Native]):
         bounds: float | tuple[float, float, float, float] = 10.0,
         N_points: int | tuple[int, int] = 200,
         t_merg_offset: bool = True,
+        plane: dict | None = None,
+        out: str | None = None,
         **kwargs,
     ):
-        data = Native(sim, var, sampling)
+        # contours only interpolate, so the plane's own image is kept at one pixel
+        data = _on_plane(Native(sim, var, _cut(sampling, plane), out), plane, resolution=1)
         if "t_merg" in sim.md and t_merg_offset:
             self.t_off = sim.md["t_merg"]
         super().__init__(data=data, bounds=bounds, N_points=N_points, **kwargs)
@@ -1293,9 +1320,12 @@ class DerivedContourPlot(ContourPlot[Derived]):
         bounds: float | tuple[float, float, float, float] = 10.0,
         N_points: int | tuple[int, int] = 200,
         t_merg_offset: bool = True,
+        plane: dict | None = None,
+        out: str | None = None,
         **kwargs,
     ):
-        data = Derived(sim, var, depends, definition, sampling)
+        data = Derived(sim, var, depends, definition, _cut(sampling, plane), out)
+        data = _on_plane(data, plane, resolution=1)
         if "t_merg" in sim.md and t_merg_offset:
             self.t_off = sim.md["t_merg"]
         super().__init__(data=data, bounds=bounds, N_points=N_points, **kwargs)

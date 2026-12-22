@@ -47,7 +47,11 @@ except ModuleNotFoundError:
 import yaaps as ya  # noqa: E402
 import yaaps.plot2D as yp  # noqa: E402
 from yaaps.datatypes import Native  # noqa: E402
+from yaaps.pdf import batch_pdf, batch_pdf_anim  # noqa: E402
+from yaaps.plot3D import batch_render3d, batch_render3d_anim  # noqa: E402
 from yaaps.plot_formatter import PlotFormatter  # noqa: E402
+from yaaps.surface import batch_skymap, batch_skymap_anim, batch_surface  # noqa: E402
+from yaaps.waveform import batch_gw  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Utility helpers
@@ -87,12 +91,36 @@ def _eval_func(func_str: str | None) -> Callable | None:
     raise ValueError(f"'{func_str}' does not evaluate to a callable")
 
 
+def _slice_kwargs(cfg: dict[str, Any]) -> dict[str, Any]:
+    """
+    Plot arguments for a section's `plane` table and `out` key.
+
+    `plane = {normal = [..], origin = [..], up = [..]}` cuts the 3D dump of
+    each variable with that plane instead of reading a slice dump. The image
+    covers the section's `boundary` unless the table sets `extent`.
+    """
+    kwargs: dict[str, Any] = {}
+    if "plane" in cfg:
+        b = cfg.get("boundary")
+        extent = {} if b is None else {"extent": (-b, b, -b, b)}
+        kwargs["plane"] = {**extent, **cfg["plane"]}
+    if "out" in cfg:
+        kwargs["out"] = cfg["out"]
+    return kwargs
+
+
+def _native(sim: ya.Simulation, var: str, sampling: str, cfg: dict[str, Any]) -> Native:
+    """The data a section's plots are made from: the slice dump, or the 3D dump for a plane."""
+    return Native(sim, var, "xyz" if "plane" in cfg else sampling, cfg.get("out"))
+
+
 def _build_contour_plots(
     sim: ya.Simulation,
     ax: plt.Axes,
     contour_cfg: dict[str, Any],
     formatter: str,
     sampling: str,
+    plane: dict[str, Any] | None = None,
 ) -> list[yp.NativeContourPlot]:
     """Build NativeContourPlot objects from a contour config dict."""
     plots = []
@@ -107,6 +135,10 @@ def _build_contour_plots(
         kwargs["ax"] = ax
         kwargs["formatter"] = formatter
         kwargs["cbar"] = item.get("cbar", False)
+        if plane is not None:
+            kwargs["plane"] = plane
+        if "out" in item:
+            kwargs["out"] = item["out"]
         # Contour-specific matplotlib kwargs
         if "levels" in item:
             kwargs["levels"] = item["levels"]
@@ -130,31 +162,38 @@ def _build_contour_plots(
     return plots
 
 
-def _get_times_for_sim(
-    sim: ya.Simulation,
-    var: str,
-    sampling: str,
-    time_list: list[float] | None = None,
-    time_min: float | None = None,
-    time_max: float | None = None,
-    time_every: int = 1,
-) -> np.ndarray:
-    """Get available times for a simulation variable, filtered."""
-    data = Native(sim, var, sampling)
-    times = data.time_range
-    if time_min is not None:
-        times = times[times >= time_min]
-    if time_max is not None:
-        times = times[times <= time_max]
-    times = times[::time_every]
-    if time_list is not None:
-        # Find nearest available time for each requested time
-        selected = []
-        for t in time_list:
-            idx = np.argmin(np.abs(times - t))
-            selected.append(times[idx])
-        times = np.unique(selected)
+def _pm(sim: ya.Simulation, cfg: dict[str, Any]) -> float:
+    """What a section counts its times from: the merger for `times_pm`, else the start."""
+    return sim.md["t_merg"] if "times_pm" in cfg else 0.0
+
+
+def _select_times(times: np.ndarray, cfg: dict[str, Any], t0: float = 0.0) -> np.ndarray:
+    """
+    Dump times picked by a section's `time_min`, `time_max`, `time_every` and
+    `times` or `times_pm` (nearest dump each).
+
+    `times` are simulation times. `times_pm` are times after merger, and so
+    are `time_min` and `time_max` next to it; `t0` is then the merger time
+    of the simulation the dump times belong to (`_pm`). The result is in the
+    frame of the section, `_pm` added gives the dump time of a simulation.
+    """
+    times = np.asarray(times, dtype=float) - t0
+    if cfg.get("time_min") is not None:
+        times = times[times >= cfg["time_min"]]
+    if cfg.get("time_max") is not None:
+        times = times[times <= cfg["time_max"]]
+    times = times[:: cfg.get("time_every", 1)]
+    wanted = cfg.get("times_pm", cfg.get("times"))
+    if wanted is not None and len(times):
+        times = np.unique([times[np.argmin(np.abs(times - t))] for t in wanted])
     return times
+
+
+def _get_times_for_sim(
+    sim: ya.Simulation, var: str, sampling: str, cfg: dict[str, Any]
+) -> np.ndarray:
+    """Selected times of a simulation variable, in the frame of the section."""
+    return _select_times(_native(sim, var, sampling, cfg).time_range, cfg, _pm(sim, cfg))
 
 
 # Warning key -> message. Keyed on things that stay stable across frames
@@ -194,7 +233,7 @@ def _safe_color_plot(
     boundary: float | None = None,
 ) -> Warning_ | None:
     """
-    Plot one variable into `ax` at `time`, or leave it blank if the
+    Plot one variable into `ax` at dump time `time`, or leave it blank if the
     variable doesn't exist for this sim, or this sim hasn't produced data
     covering `time` yet (rather than silently falling back to the nearest
     available - possibly very different - iteration).
@@ -205,7 +244,7 @@ def _safe_color_plot(
     sampling = plot_kwargs["sampling"]
 
     try:
-        data = Native(sim, var, sampling)
+        data = _native(sim, var, sampling, plot_kwargs)
     except (ValueError, KeyError) as exc:
         _blank_axis(ax, title=sim.name)
         return (
@@ -224,15 +263,16 @@ def _safe_color_plot(
         )
 
     color_plot = yp.NativeColorPlot(sim=sim, **plot_kwargs)
-    color_plot.plot(time)
+    # the plot classes count time from the merger if the run has a t_merg
+    color_plot.plot(time - color_plot.t_off)
 
     if contour_cfg is not None:
         try:
             contour_plots = _build_contour_plots(
-                sim, ax, contour_cfg, formatter_mode, contour_sampling
+                sim, ax, contour_cfg, formatter_mode, contour_sampling, plot_kwargs.get("plane")
             )
             for cp in contour_plots:
-                cp.plot(time)
+                cp.plot(time - cp.t_off)
         except (ValueError, KeyError):
             # Missing contour overlay data shouldn't blank an otherwise-good
             # panel; just skip the overlay for this frame.
@@ -567,6 +607,7 @@ def _render_sim_combined_frame(args_tuple: tuple) -> tuple[str | None, list[Warn
             draw_meshblocks=meshblocks,
             ax=ax,
             formatter=formatter_mode,
+            **_slice_kwargs(cfg),
         )
         if cmap is not None:
             plot_kwargs["cmap"] = cmap
@@ -581,7 +622,7 @@ def _render_sim_combined_frame(args_tuple: tuple) -> tuple[str | None, list[Warn
             sim,
             ax,
             plot_kwargs,
-            time,
+            time + _pm(sim, cfg),
             contour_cfg=contour_cfg,
             contour_sampling=sampling,
             formatter_mode=formatter_mode,
@@ -624,15 +665,9 @@ def _plot_sim_combined(
         keys = [keys]
     sampling = cfg.get("sampling", "xy")
     boundary = cfg.get("boundary")
-    time_list = cfg.get("times")
-    time_min = cfg.get("time_min")
-    time_max = cfg.get("time_max")
-    time_every = cfg.get("time_every", 1)
 
     # Get times from first sim/first var
-    times = _get_times_for_sim(
-        sims[0], keys[0], sampling, time_list, time_min, time_max, time_every
-    )
+    times = _get_times_for_sim(sims[0], keys[0], sampling, cfg)
 
     sim_paths = [sim.path for sim in sims]
     tasks = []
@@ -706,6 +741,7 @@ def _render_var_combined_frame(args_tuple: tuple) -> tuple[str | None, list[Warn
             draw_meshblocks=meshblocks,
             ax=ax,
             formatter=formatter_mode,
+            **_slice_kwargs(cfg),
         )
         if cmap is not None:
             plot_kwargs["cmap"] = cmap
@@ -721,7 +757,7 @@ def _render_var_combined_frame(args_tuple: tuple) -> tuple[str | None, list[Warn
             sim,
             ax,
             plot_kwargs,
-            time,
+            time + _pm(sim, cfg),
             contour_cfg=var_contour,
             contour_sampling=var_sampling,
             formatter_mode=formatter_mode,
@@ -760,19 +796,13 @@ def _plot_var_combined(
     variables = cfg["vars"]  # list of var names or dicts with per-var options
     sampling = cfg.get("sampling", "xy")
     boundary = cfg.get("boundary")
-    time_list = cfg.get("times")
-    time_min = cfg.get("time_min")
-    time_max = cfg.get("time_max")
-    time_every = cfg.get("time_every", 1)
 
     # Determine first var name for time range
     first_var = variables[0] if isinstance(variables[0], str) else variables[0]["var"]
 
     tasks = []
     for sim in sims:
-        times = _get_times_for_sim(
-            sim, first_var, sampling, time_list, time_min, time_max, time_every
-        )
+        times = _get_times_for_sim(sim, first_var, sampling, cfg)
         sim_dir = os.path.join(output_dir, section_name, sim.name)
         os.makedirs(sim_dir, exist_ok=True)
         for ti, time in enumerate(times):
@@ -848,6 +878,7 @@ def _sim_anim_render_frame(task: tuple[int, float]) -> tuple[str | None, list[Wa
             draw_meshblocks=meshblocks,
             ax=ax,
             formatter=formatter_mode,
+            **_slice_kwargs(cfg),
         )
         if cmap is not None:
             plot_kwargs["cmap"] = cmap
@@ -912,7 +943,7 @@ def _anim_sim_combined(
     all_times = []
     for sim in sims:
         try:
-            data = Native(sim, var, sampling)
+            data = _native(sim, var, sampling, cfg)
         except (ValueError, KeyError) as exc:
             print(f"  WARNING: [{sim.name}] variable {var!r} not available: {exc}", file=sys.stderr)
             continue
@@ -1038,6 +1069,7 @@ def _var_anim_render_frame(task: tuple[int, float]) -> tuple[str | None, list[Wa
             draw_meshblocks=meshblocks,
             ax=ax,
             formatter=formatter_mode,
+            **_slice_kwargs(cfg),
         )
         if cmap is not None:
             plot_kwargs["cmap"] = cmap
@@ -1097,7 +1129,7 @@ def _anim_var_combined(
 
     for sim in sims:
         try:
-            data = Native(sim, first_var, sampling)
+            data = _native(sim, first_var, sampling, cfg)
         except (ValueError, KeyError) as exc:
             print(
                 f"  WARNING: [{sim.name}] variable {first_var!r} not available, "
@@ -1172,7 +1204,17 @@ PLOT_TYPES = {
     "var_combined": _plot_var_combined,
     "sim_combined_anim": _anim_sim_combined,
     "var_combined_anim": _anim_var_combined,
+    "pdf": batch_pdf,
+    "pdf_anim": batch_pdf_anim,
+    "gw": batch_gw,
+    "skymap": batch_skymap,
+    "skymap_anim": batch_skymap_anim,
+    "surface": batch_surface,
+    "render3d": batch_render3d,
+    "render3d_anim": batch_render3d_anim,
 }
+# handlers that draw one figure in this process and take no CPU count
+_SERIAL_TYPES = {"hst", "gw"}
 
 
 def main() -> None:
@@ -1250,9 +1292,20 @@ def main() -> None:
 
         print(f"Processing [{section_name}] (type={plot_type})...")
 
+        if "times_pm" in section_cfg:
+            no_merger = [sim.name for sim in sims if "t_merg" not in sim.md]
+            if "times" in section_cfg or no_merger:
+                why = (
+                    "has both times and times_pm"
+                    if "times" in section_cfg
+                    else (f"times_pm needs t_merg in the metadata.json of {', '.join(no_merger)}")
+                )
+                print(f"WARNING: [{section_name}] {why}, skipping.", file=sys.stderr)
+                continue
+
         handler = PLOT_TYPES[plot_type]
         try:
-            if plot_type == "hst":
+            if plot_type in _SERIAL_TYPES:
                 handler(sims, args.output_dir, section_name, section_cfg)
             else:
                 handler(sims, args.output_dir, section_name, section_cfg, args.cpus)

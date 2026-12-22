@@ -139,8 +139,14 @@ def untangle_xyz(xyz, samp):
 
     Returns:
         A 3D NumPy array of shape (3, n_meshblocks, nx1, nx2) containing
-        the meshgrid coordinates for each spatial direction.
+        the meshgrid coordinates for each spatial direction. For a 3D
+        sampling the shape is (3, n_meshblocks, nx1, nx2, nx3).
     """
+    if len(samp) == 3:
+        x, y, z = xyz
+        return np.stack(
+            np.broadcast_arrays(x[:, :, None, None], y[:, None, :, None], z[:, None, None, :])
+        )
     cc = np.zeros((3, len(xyz[0]), len(xyz[0][0]), len(xyz[1][0])))
     i1, i2 = int(samp[0][1]) - 1, int(samp[1][1]) - 1
     for imb, coords in enumerate(zip(*xyz, strict=False)):

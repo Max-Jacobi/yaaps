@@ -90,6 +90,113 @@ var = "ye"
 [[state_snapshots.vars]]
 var = "heating_rate"
 
+# --- 3D dumps (docs/datatypes.md, docs/plot3D.md) -------------------------------------------
+
+# A `plane` table on a sim_combined, var_combined or *_anim section cuts the 3D
+# dump of each variable (coarsened .cbin or full 3D .bin) with that plane
+# instead of reading a slice dump. `normal` is required; `origin` is a point on
+# the plane, `up` fixes the vertical direction in the plot. `out` picks the
+# output by its id if several hold the variable; the coarsened one is the
+# default. Contours follow the same plane.
+[rho_tilted]
+type = "sim_combined"
+vars = ["rho"]
+times = [50.0]
+boundary = 40.0
+vmin = 1e8
+vmax = 1e15
+paper_format = true
+# out = "mhd_w_bcc_3D"
+
+[rho_tilted.plane]
+normal = [0.0, 1.0, 1.0]
+origin = [9.0, -30.0, 0.0]
+
+[[rho_tilted.contour]]
+var = "rho"
+bounds = 40.0
+levels = [1e10, 1e13]
+colors = "white"
+cbar = false
+
+# Isosurfaces (kind = "iso", the default) or a volume rendering (kind =
+# "volume") of a box of half-width `bounds` around `center`, one panel per
+# simulation. Needs pyvista. `levels`, `vmin` and `vmax` are in the units of the
+# formatter. `clip` cuts a quadrant or octant away. Set `vmin`/`vmax` for a
+# volume, the default range of a variable is mostly fog.
+[star_iso]
+type = "render3d"
+var = "rho"
+levels = [1e-8, 1e-6, 1e-5, 1e-4]
+color_var = "T"
+clip = "+x-y"
+bounds = 14.0
+center = [9.0, -30.0, 0.0]
+times = [50.0]
+
+# `orbit` turns the camera by that many degrees per frame. With a single time
+# it makes one full turn around that dump.
+# [star_orbit]
+# type = "render3d_anim"
+# kind = "volume"
+# var = "rho"
+# vmin = 1e-7
+# vmax = 1e-3
+# bounds = 14.0
+# center = [9.0, -30.0, 0.0]
+# times = [50.0]
+# orbit = 10.0
+
+# --- Other outputs (docs/waveform.md, docs/pdf.md, docs/surface.md) ---------
+
+# Gravitational waves from the Psi4 multipoles (needs watpy). All simulations
+# in one figure. f0 and mass are taken from each run's metadata.json if not
+# given here; without f0 the cutoff is estimated from the early signal, which
+# only works for runs that contain the inspiral.
+[gw]
+type = "gw"
+radius = 400
+mode = [2, 2]
+panels = ["strain", "freq", "psd", "energy"]
+align = "merger"
+formatter = "paper"
+
+# Mass in the (rho, T) plane from a `file_type = pdf` output. `id` is the
+# output's parfile id.
+[rhoT]
+type = "pdf"
+id = "rhoT"
+times = [0.0, 25.0, 50.0]
+paper_format = true
+vmin = 1e-12
+vmax = 1.0
+
+# [rhoT_movie]
+# type = "pdf_anim"
+# id = "rhoT"
+# time_every = 2
+# paper_format = true
+# vmin = 1e-12
+# vmax = 1.0
+# fps = 12
+
+# A variable on a `file_type = sph` sphere (needs surface_analysis).
+[ye_sky]
+type = "skymap"
+vars = ["ye"]
+radius = 300.0
+projection = "mollweide"
+times = [1000.0]
+
+# Results of surface_analysis' post-processing scripts, simulations overlaid.
+# `results` is a folder name or glob below each run directory.
+[ejecta]
+type = "surface"
+results = "surface_analysis*"
+scalars = ["mdot_g", "mej_g"]
+hist = ["vinf_geodesic"]
+ylog = ["mej_g"]
+
 # [rho_anim]
 # type = "sim_combined_anim"
 # vars = "rho"
