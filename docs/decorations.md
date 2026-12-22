@@ -12,27 +12,36 @@ from yaaps.decorations import update_color_kwargs, var_alias
 
 ## Variable Aliases
 
-The `var_alias` dictionary maps short, human-friendly variable names to their full internal names used in the HDF5 output files.
+The `var_alias` dictionary maps short, human-friendly variable names to the names used in the output files. Each entry is a `VarName(gra, athk)` holding the GRAthena++ and the AthenaK name of the variable (`None` if that code does not write it). `Simulation.code` (`"gra"` or `"athk"`) picks the field that is looked up on disk.
 
 ```python
-from yaaps.decorations import var_alias
+from yaaps.decorations import var_alias, canonical
+
+var_alias["rho"]        # VarName(gra='hydro.prim.rho', athk='dens')
+var_alias["rho"].athk   # 'dens'
+canonical("dens")       # 'hydro.prim.rho'
 ```
 
-| Short alias | Full internal name |
-|-------------|-------------------|
-| `"rho"` | `"hydro.prim.rho"` |
-| `"p"` | `"hydro.prim.p"` |
-| `"ye"` | `"passive_scalar.r_0"` |
-| `"s"` | `"hydro.aux.s"` |
-| `"util_x"` | `"hydro.prim.util_u_1"` |
-| `"util_y"` | `"hydro.prim.util_u_2"` |
-| `"util_z"` | `"hydro.prim.util_u_3"` |
-| `"B_x"` | `"B.Bcc_1"` |
-| `"B_y"` | `"B.Bcc_2"` |
-| `"B_z"` | `"B.Bcc_3"` |
-| `"b_x"` | `"field.aux.b_u_1"` |
-| `"b_y"` | `"field.aux.b_u_2"` |
-| `"b_z"` | `"field.aux.b_u_3"` |
+Default colormaps, units and labels are keyed on the GRAthena++ name. `canonical(name)` returns the GRAthena++ name of an AthenaK variable (other names pass through), so an AthenaK variable listed here gets the same defaults. `reverse_var_alias` maps the native names of both codes back to the alias.
+
+| Short alias | GRAthena++ name | AthenaK name |
+|-------------|-----------------|--------------|
+| `"rho"` | `"hydro.prim.rho"` | `"dens"` |
+| `"p"` | `"hydro.prim.p"` | `"press"` |
+| `"ye"` | `"passive_scalar.r_0"` | `"s_00"` |
+| `"T"` | `"hydro.aux.T"` | `"temperature"` |
+| `"s"` | `"hydro.aux.s"` | — |
+| `"util_x"`, `"util_y"`, `"util_z"` | `"hydro.prim.util_u_1"` ... | `"velx"`, `"vely"`, `"velz"` |
+| `"B_x"`, `"B_y"`, `"B_z"` | `"B.Bcc_1"` ... | `"bcc1"`, `"bcc2"`, `"bcc3"` |
+| `"b_x"`, `"b_y"`, `"b_z"` | `"field.aux.b_u_1"` ... | — |
+| `"heating_rate"`, `"qdot_code"`, `"fnu_lum"`, `"transition_w"`, `"X_err"`, `"fnu"`, `"nse_state"` | `"hydro.aux.<name>"` | `"rhine_<name>"` |
+| `"rhine_dye"`, ..., `"rhine_qreent"` | `"hydro.aux.rhine_<name>"` | `"rhine_<name>"` |
+| `"con_H"`, `"con_M"`, `"con_C"` | `"geom.con.H"` ... | `"con_H"` ... |
+
+The M1 aliases below have no AthenaK name yet.
+
+| Short alias | GRAthena++ name |
+|-------------|-----------------|
 | `"m1_E_e"` | `"M1.lab.sc_E_00"` |
 | `"m1_E_a"` | `"M1.lab.sc_E_01"` |
 | `"m1_E_x"` | `"M1.lab.sc_E_02"` |

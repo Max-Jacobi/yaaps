@@ -6,6 +6,7 @@ settings for various variables commonly used in GRAthena++ simulations.
 """
 
 from collections.abc import Callable
+from typing import NamedTuple
 
 import numpy as np
 from matplotlib.colors import AsinhNorm, LinearSegmentedColormap, LogNorm, Normalize
@@ -87,50 +88,78 @@ _color_kwargs_default: dict[str, Callable[[dict], dict]] = {
     "default": _update_defaults(cmap="viridis", norm="lin"),
 }
 
-var_alias: dict[str, str] = {
-    "rho": "hydro.prim.rho",
-    "p": "hydro.prim.p",
-    "ye": "passive_scalar.r_0",
-    "s": "hydro.aux.s",
-    "util_x": "hydro.prim.util_u_1",
-    "util_y": "hydro.prim.util_u_2",
-    "util_z": "hydro.prim.util_u_3",
-    "B_x": "B.Bcc_1",
-    "B_y": "B.Bcc_2",
-    "B_z": "B.Bcc_3",
-    "b_x": "field.aux.b_u_1",
-    "b_y": "field.aux.b_u_2",
-    "b_z": "field.aux.b_u_3",
-    "m1_E_e": "M1.lab.sc_E_00",
-    "m1_E_ae": "M1.lab.sc_E_01",
-    "m1_E_x": "M1.lab.sc_E_02",
-    "m1_nG_e": "M1.lab.sc_nG_00",
-    "m1_nG_ae": "M1.lab.sc_nG_01",
-    "m1_nG_x": "M1.lab.sc_nG_02",
-    "m1_J_e": "M1.rad.sc_J_00",
-    "m1_J_ae": "M1.rad.sc_J_01",
-    "m1_J_x": "M1.rad.sc_J_02",
-    "m1_n_e": "M1.rad.sc_n_00",
-    "m1_n_ae": "M1.rad.sc_n_01",
-    "m1_n_x": "M1.rad.sc_n_02",
-    "m1_eta_1_e": "M1.radmat.sc_eta_00",
-    "m1_eta_1_ae": "M1.radmat.sc_eta_01",
-    "m1_eta_1_x": "M1.radmat.sc_eta_02",
-    "m1_eta_0_e": "M1.radmat.sc_eta_0_00",
-    "m1_eta_0_ae": "M1.radmat.sc_eta_0_01",
-    "m1_eta_0_x": "M1.radmat.sc_eta_0_02",
-    "m1_kappa_1_e": "M1.radmat.sc_kap_a_00",
-    "m1_kappa_1_ae": "M1.radmat.sc_kap_a_01",
-    "m1_kappa_1_x": "M1.radmat.sc_kap_a_02",
-    "m1_kappa_0_e": "M1.radmat.sc_kap_a_0_00",
-    "m1_kappa_0_ae": "M1.radmat.sc_kap_a_0_01",
-    "m1_kappa_0_x": "M1.radmat.sc_kap_a_0_02",
-    "m1_scat_1_e": "M1.radmat.sc_kap_s_00",
-    "m1_scat_1_ae": "M1.radmat.sc_kap_s_01",
-    "m1_scat_1_x": "M1.radmat.sc_kap_s_02",
+
+class VarName(NamedTuple):
+    """Native name of one variable in each supported code (None: not written by that code)."""
+
+    gra: str | None = None  # GRAthena++
+    athk: str | None = None  # AthenaK
+
+
+# short alias -> native names. `Simulation.code` ("gra" or "athk") picks the field
+# to look up on disk; decorations, units and labels are keyed on the GRAthena++
+# name and reach AthenaK variables through `canonical`.
+var_alias: dict[str, VarName] = {
+    "rho": VarName("hydro.prim.rho", "dens"),
+    "p": VarName("hydro.prim.p", "press"),
+    "ye": VarName("passive_scalar.r_0", "s_00"),
+    "T": VarName("hydro.aux.T", "temperature"),
+    "s": VarName("hydro.aux.s"),
+    "util_x": VarName("hydro.prim.util_u_1", "velx"),
+    "util_y": VarName("hydro.prim.util_u_2", "vely"),
+    "util_z": VarName("hydro.prim.util_u_3", "velz"),
+    "B_x": VarName("B.Bcc_1", "bcc1"),
+    "B_y": VarName("B.Bcc_2", "bcc2"),
+    "B_z": VarName("B.Bcc_3", "bcc3"),
+    "b_x": VarName("field.aux.b_u_1"),
+    "b_y": VarName("field.aux.b_u_2"),
+    "b_z": VarName("field.aux.b_u_3"),
+    "m1_E_e": VarName("M1.lab.sc_E_00"),
+    "m1_E_ae": VarName("M1.lab.sc_E_01"),
+    "m1_E_x": VarName("M1.lab.sc_E_02"),
+    "m1_nG_e": VarName("M1.lab.sc_nG_00"),
+    "m1_nG_ae": VarName("M1.lab.sc_nG_01"),
+    "m1_nG_x": VarName("M1.lab.sc_nG_02"),
+    "m1_J_e": VarName("M1.rad.sc_J_00"),
+    "m1_J_ae": VarName("M1.rad.sc_J_01"),
+    "m1_J_x": VarName("M1.rad.sc_J_02"),
+    "m1_n_e": VarName("M1.rad.sc_n_00"),
+    "m1_n_ae": VarName("M1.rad.sc_n_01"),
+    "m1_n_x": VarName("M1.rad.sc_n_02"),
+    "m1_eta_1_e": VarName("M1.radmat.sc_eta_00"),
+    "m1_eta_1_ae": VarName("M1.radmat.sc_eta_01"),
+    "m1_eta_1_x": VarName("M1.radmat.sc_eta_02"),
+    "m1_eta_0_e": VarName("M1.radmat.sc_eta_0_00"),
+    "m1_eta_0_ae": VarName("M1.radmat.sc_eta_0_01"),
+    "m1_eta_0_x": VarName("M1.radmat.sc_eta_0_02"),
+    "m1_kappa_1_e": VarName("M1.radmat.sc_kap_a_00"),
+    "m1_kappa_1_ae": VarName("M1.radmat.sc_kap_a_01"),
+    "m1_kappa_1_x": VarName("M1.radmat.sc_kap_a_02"),
+    "m1_kappa_0_e": VarName("M1.radmat.sc_kap_a_0_00"),
+    "m1_kappa_0_ae": VarName("M1.radmat.sc_kap_a_0_01"),
+    "m1_kappa_0_x": VarName("M1.radmat.sc_kap_a_0_02"),
+    "m1_scat_1_e": VarName("M1.radmat.sc_kap_s_00"),
+    "m1_scat_1_ae": VarName("M1.radmat.sc_kap_s_01"),
+    "m1_scat_1_x": VarName("M1.radmat.sc_kap_s_02"),
+    # RHINE / transition EOS
+    **{
+        k: VarName(f"hydro.aux.{k}", f"rhine_{k}")
+        for k in "heating_rate qdot_code fnu_lum transition_w X_err fnu nse_state".split()
+    },
+    **{
+        f"rhine_{k}": VarName(f"hydro.aux.rhine_{k}", f"rhine_{k}")
+        for k in "dye dyn dyp dya dyh dah dma qphys qexit qreent".split()
+    },
+    **{f"con_{k}": VarName(f"geom.con.{k}", f"con_{k}") for k in ("H", "M", "C")},
 }
 
-reverse_var_alias = {v: k for k, v in var_alias.items()}
+reverse_var_alias = {name: k for k, v in var_alias.items() for name in v if name}
+_athk_to_gra = {v.athk: v.gra for v in var_alias.values() if v.athk and v.gra}
+
+
+def canonical(var: str) -> str:
+    """Return the GRAthena++ name of an AthenaK variable (other names pass through)."""
+    return _athk_to_gra.get(var, var)
 
 
 def update_color_kwargs(var: str, kwargs: dict, data: np.ndarray) -> dict:
@@ -153,6 +182,7 @@ def update_color_kwargs(var: str, kwargs: dict, data: np.ndarray) -> dict:
     Raises:
         ValueError: If an unknown normalization type is specified.
     """
+    var = canonical(var)
     if var in _color_kwargs_default:
         kwargs = _color_kwargs_default[var](kwargs)
     else:  # default

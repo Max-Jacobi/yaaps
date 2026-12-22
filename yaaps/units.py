@@ -23,6 +23,8 @@ Example:
 
 import re
 
+from .decorations import canonical
+
 # Dictionary mapping variable names/patterns to (conversion_factor, unit_label) tuples.
 # The conversion factor converts from code units to the displayed units.
 # Keys can be strings (matched by endswith) or compiled regex patterns.
@@ -36,6 +38,12 @@ units: dict[str | re.Pattern, tuple[float, str]] = {
     # of the baryon mass, so their integrals are M_sun c^2.
     re.compile(r"[67]-scalar$"): (1.7870936689836656e54, " [erg]"),
     re.compile(r"\d+-scalar$"): (1.0, r" [$M_\odot$]"),
+    # AthenaK .hst columns that a generic suffix key below would claim
+    # ("rho-max" ends in "x" -> km).
+    "rho-max": (6.175828477586656e17, " [g cm$^{-3}$]"),
+    "T-max": (1.0, " [MeV]"),
+    re.compile(r"(Xsum-err|mex)$"): (1.0, ""),
+    re.compile("m-ej-"): (1.0, r" [$M_\odot$]"),
     # RHINE / transition-EOS derived fields (gr-athena eos_utils.cpp). Listed
     # before the generic suffix keys so e.g. X_err is not claimed by "r" (km).
     # heating_rate and the rhine_d* rates are written in physical units already;
@@ -138,6 +146,7 @@ class UnitConverter:
 
             Returns (1.0, "") if no matching conversion is found.
         """
+        field_name = canonical(field_name)
         for key in self._conversions:
             if isinstance(key, str) and field_name.endswith(key):
                 return self._conversions[key]
@@ -266,6 +275,12 @@ class FieldLabels:
             "6-scalar": r"$E_{\mathrm{B}}$",
             "7-scalar": r"$E_{\mathrm{mix}}$",
             "max_abs_Xcons_err": r"$\max|\Delta X_{\mathrm{cons}}|$",
+            # AthenaK history (.hst) columns
+            "rho-max": r"$\rho_{\max}$",
+            "T-max": r"$T_{\max}$",
+            "alpha-min": r"$\alpha_{\min}$",
+            "m-ej-geod": r"$M_{\mathrm{ej}}^{\mathrm{geod}}$",
+            "m-ej-bern": r"$M_{\mathrm{ej}}^{\mathrm{bern}}$",
         }
 
     def get_label(self, field_name: str) -> str:
@@ -281,7 +296,7 @@ class FieldLabels:
         Returns:
             LaTeX-formatted label string, or the field_name if not found.
         """
-        return self._labels.get(field_name, field_name)
+        return self._labels.get(canonical(field_name), field_name)
 
     def add_label(self, field_name: str, label: str) -> None:
         """

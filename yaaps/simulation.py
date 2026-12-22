@@ -1,13 +1,15 @@
 """
-Simulation module for managing GRAthena++ simulation data.
+Simulation module for managing GRAthena++ and AthenaK simulation data.
 
 This module provides the Simulation class, which serves as the main entry point
-for loading and interacting with GRAthena++ simulation output data, including
+for loading and interacting with simulation output data, including
 parameter files, history files, waveform data, tracer particles, and 2D plots.
 """
 
+import glob
 import json
 import os
+import re
 import tempfile
 from collections.abc import Iterable
 from functools import lru_cache
@@ -18,7 +20,7 @@ from .athena_read import hst
 from .decorations import var_alias
 from .input import Input
 from .plot2D import NativeColorPlot
-from .scrape import AthdfScraper, find_restart_dirs
+from .scrape import AthdfScraper, AthkScraper, athdf_parfile, bin_parfile, find_restart_dirs
 
 
 class Simulation:
@@ -38,16 +40,24 @@ class Simulation:
             timesteps), no separate combine step is required.
         input_path: Optional explicit path to the input/parameter file.
             If not provided, searches for .inp or .par files in the directory.
+            If there is none, the parameters are recovered from the dumps:
+            completely for AthenaK (every .bin file embeds the parameter
+            file), and job, mesh and meshblock only for GRAthena++ (rebuilt
+            from an .athdf file). With history files alone only the problem
+            ID is known, which is enough for `hst`, `tra` and `horizon`.
 
     Attributes:
         path: Absolute path to the simulation directory.
         name: Short name derived from the directory path.
         input: Parsed Input object containing simulation parameters.
-        problem_id: The problem ID from the input file.
+        code: Which code wrote the run, "gra" (GRAthena++) or "athk" (AthenaK),
+            recognised from the parameter file.
+        problem_id: The problem ID (AthenaK: basename) from the input file.
         dx: List of grid spacings [dx1, dx2, dx3] at the finest refinement level.
 
     Raises:
-        RuntimeError: If no valid parameter file is found in the directory.
+        FileNotFoundError: If the directory holds neither a parameter file
+            nor dumps or history files to recover the parameters from.
 
     Example:
         >>> sim = Simulation("/path/to/simulation/output")
@@ -57,6 +67,7 @@ class Simulation:
     """
 
     path: str
+    code: str
     problem_id: str
     input: Input
     name: str
@@ -94,7 +105,7 @@ class Simulation:
                     continue
                 break
             else:
-                raise FileNotFoundError("Could not find valid parfile")
+                self.input = _input_from_output(self._restart_dirs)
         else:
             self.input = Input(input_path)
 
@@ -106,8 +117,14 @@ class Simulation:
                 with open(md_path) as f:
                     self.md = json.load(f)
 
+        # AthenaK names its output files after job/basename
+        self.code = "athk" if "basename" in self.input["job"] else "gra"
+
         rl = 0
-        if "trackers_extrema/ref_level" in self.input:
+        if self.code == "athk":
+            if "mesh_refinement/num_levels" in self.input:
+                rl = self.input["mesh_refinement/num_levels"] - 1
+        elif "trackers_extrema/ref_level" in self.input:
             rl = self.input["trackers_extrema/ref_level"][0]
         else:
             for i_track in range(5):
@@ -117,11 +134,11 @@ class Simulation:
                     continue
                 rl = max(rl, self.input[f"trackers_extrema/ref_level_{i_track}"][0])
         self.dx: list[float] = []
-        for ii in range(1, 4):
+        for ii in range(1, 4) if "mesh" in self.input else ():
             bb = self.input[f"mesh/x{ii}max"] - self.input[f"mesh/x{ii}min"]
             nx = self.input[f"mesh/nx{ii}"]
             self.dx.append(bb / nx / 2**rl)
-        self.problem_id = self.input["job/problem_id"]
+        self.problem_id = self.input["job/basename" if self.code == "athk" else "job/problem_id"]
 
     @property
     @lru_cache  # noqa: B019 -- intentional cache on long-lived Simulation instance
@@ -133,10 +150,16 @@ class Simulation:
         per-restart .hst files are concatenated (in restart order) before
         parsing, so history spanning multiple restarts loads as one series.
 
+        AthenaK writes one history file per physics module
+        (``<basename>.mhd.hst``, ``.user.hst``, ...); their columns are
+        merged on the common times.
+
         Returns:
             Dictionary mapping column names to NumPy arrays of values,
             sorted by iteration or time to remove duplicate entries.
         """
+        if self.code == "athk":
+            return _load_hst_athk(self.path, self.problem_id)
         return _straighten(
             _load_ascii_multi(self.path, f"{self.problem_id}.hst", 2, hst, self._restart_dirs)
         )
@@ -161,12 +184,15 @@ class Simulation:
 
         Args:
             index: The tracer particle index.
-            prefix: File prefix, defaults to "tra".
+            prefix: File prefix, defaults to "tra". Not used for AthenaK,
+                whose compact-object trackers are ``<basename>.co_<index>.txt``.
 
         Returns:
             Dictionary mapping column names to NumPy arrays.
         """
         filename = f"{prefix}.ext{index}.txt"
+        if self.code == "athk":
+            filename = f"{self.problem_id}.co_{index}.txt"
         return _load_ascii_multi(self.path, filename, 1, _read_ascii, self._restart_dirs)
 
     def horizon(self, index: int) -> dict:
@@ -186,18 +212,17 @@ class Simulation:
     @lru_cache  # noqa: B019 -- intentional cache on long-lived Simulation instance
     def scrape(self) -> AthdfScraper:
         """
-        Get the directory scraper for accessing athdf output files.
+        Get the directory scraper for accessing the mesh dump files.
 
         Returns:
-            An AthdfScraper object configured for this simulation's
-            meshblock structure.
+            An AthdfScraper (GRAthena++) or AthkScraper (AthenaK) object
+            configured for this simulation's meshblock structure.
         """
         n_mb_x1 = self.input["meshblock/nx1"]
         n_mb_x2 = self.input["meshblock/nx2"]
         n_mb_x3 = self.input["meshblock/nx3"]
-        return AthdfScraper(
-            self.path, N_B=(n_mb_x1, n_mb_x2, n_mb_x3), source_dirs=self._restart_dirs
-        )
+        scraper = AthkScraper if self.code == "athk" else AthdfScraper
+        return scraper(self.path, N_B=(n_mb_x1, n_mb_x2, n_mb_x3), source_dirs=self._restart_dirs)
 
     @lru_cache  # noqa: B019 -- intentional cache on long-lived Simulation instance
     def available(self, var: str) -> list:
@@ -235,7 +260,7 @@ class Simulation:
                 the requested sampling is not available.
         """
         if var in var_alias:
-            var = var_alias[var]
+            var = getattr(var_alias[var], self.code) or var
         sampling = tuple(x[:2] for x in sampling)
         candidates = [
             (vv, samp, gh)
@@ -295,6 +320,39 @@ class Simulation:
         plot = NativeColorPlot(self, *args, **kwargs)
         anim = plot.animate(times)
         return anim
+
+
+def _input_from_output(dirs: list[str]) -> Input:
+    """
+    Recover the parameters of a run that has no parameter file from its output.
+
+    Tries, in this order: the parameter file embedded in an AthenaK .bin
+    dump (complete), the mesh description of a GRAthena++ .athdf dump (job,
+    mesh and meshblock only), and the name of a history file (job only).
+    """
+    hst_files = []
+    for d in dirs:
+        try:
+            bins = os.listdir(os.path.join(d, "bin"))
+        except OSError:
+            bins = []
+        for name in bins:
+            if name.endswith(".bin"):
+                return Input.from_lines(bin_parfile(os.path.join(d, "bin", name)))
+        for name in sorted(os.listdir(d)):
+            if name.endswith(".athdf"):
+                return Input.from_lines(athdf_parfile(os.path.join(d, name)))
+            if name.endswith(".hst"):
+                hst_files.append(os.path.join(d, name))
+    for fn in hst_files:
+        with open(fn) as f:
+            athk = not f.readline().startswith("# GR-Athena++")
+        # AthenaK: <basename>.<physics>[.user].hst, GRAthena++: <problem_id>.hst
+        name = os.path.basename(fn)
+        if athk:
+            return Input.from_lines(["<job>", f"basename = {name.split('.')[0]}"])
+        return Input.from_lines(["<job>", f"problem_id = {name[: -len('.hst')]}"])
+    raise FileNotFoundError(f"Found neither a parameter file nor output files under {dirs}")
 
 
 def _load_ascii_multi(
@@ -365,6 +423,50 @@ def _load_ascii_multi(
         return loader(tmp_path)
     finally:
         os.remove(tmp_path)
+
+
+def _read_hst_athk(path: str) -> dict:
+    """
+    Read one AthenaK history file.
+
+    A restarted run appends to the file and repeats the header, so all rows
+    are read and overlapping times are resolved by `_straighten` (the vendored
+    Athena++ reader would keep only the rows after the last header).
+    """
+    names = None
+    with open(path) as f:
+        for line in f:
+            if not line.startswith("#"):
+                break
+            names = re.findall(r"\[\d+\]=(\S+)", line) or names
+    if names is None:
+        raise ValueError(f"No header found in {path}")
+    # ponytail: one column layout per file; if a restart with a new code version
+    # changes it, split at the headers and reuse _merge_by_name
+    data = np.loadtxt(path, ndmin=2, unpack=True)
+    return _straighten(dict(zip(names, data, strict=True)))
+
+
+def _load_hst_athk(path: str, basename: str) -> dict:
+    """Load all ``<basename>.*.hst`` files of an AthenaK run and merge their columns."""
+    pattern = os.path.join(glob.escape(path), f"{glob.escape(basename)}.*hst")
+    merged: dict = {}
+    for fn in sorted(glob.glob(pattern)):
+        part = _read_hst_athk(fn)
+        if not merged:
+            merged = part
+            continue
+        # the files are written together, but the last row of one may be missing
+        _, im, ip = np.intersect1d(merged["time"], part["time"], return_indices=True)
+        merged = {k: v[im] for k, v in merged.items()}
+        physics = os.path.basename(fn)[len(basename) + 1 : -len(".hst")]
+        for k, v in part.items():
+            if k in ("time", "dt"):
+                continue
+            merged[f"{physics}.{k}" if k in merged else k] = v[ip]
+    if not merged:
+        raise FileNotFoundError(f"No history file {basename}.*.hst found under {path!r}")
+    return merged
 
 
 def _merge_by_name(parts: list) -> dict:

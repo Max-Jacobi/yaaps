@@ -1,6 +1,6 @@
 # Simulation
 
-The `Simulation` class is the main entry point for accessing GRAthena++ simulation data. It provides a unified interface for loading simulation parameters, accessing time-series data, waveform extractions, tracer particles, horizon data, and creating 2D visualisations.
+The `Simulation` class is the main entry point for accessing GRAthena++ and AthenaK simulation data. The code is recognised from the parameter file (AthenaK has `job/basename`, GRAthena++ `job/problem_id`) and stored in `sim.code`. It provides a unified interface for loading simulation parameters, accessing time-series data, waveform extractions, tracer particles, horizon data, and creating 2D visualisations.
 
 ## Import
 
@@ -23,9 +23,15 @@ Simulation(path, input_path=None)
 | `path` | `str` | — | Path to the simulation output directory. |
 | `input_path` | `str \| None` | `None` | Explicit path to the `.inp` or `.par` parameter file. If `None`, the constructor searches `path` for a valid file automatically. |
 
+**Without a parameter file** the parameters are recovered from the output, in this order:
+
+1. AthenaK: the parameter file embedded in any `bin/*.bin` dump. `sim.input` is complete.
+2. GRAthena++: `job/problem_id`, `mesh` and `meshblock` rebuilt from an `.athdf` dump, with ghost zones accounted for. Other sections are missing, and `sim.dx` is that of the root grid.
+3. History files only: just the problem ID, taken from the file name. `hst`, `tra` and `horizon` work; `sim.dx` is empty and `sim.scrape` is not available.
+
 **Raises**
 
-- `FileNotFoundError` – if no valid parameter file is found in the directory.
+- `FileNotFoundError` – if the directory holds neither a parameter file nor any of the above.
 
 **Example**
 
@@ -42,7 +48,8 @@ sim = Simulation("/path/to/simulation/output")
 | `path` | `str` | Absolute path to the simulation directory. |
 | `name` | `str` | Short name derived from the directory path. |
 | `input` | `Input` | Parsed [`Input`](input.md) object containing all simulation parameters. |
-| `problem_id` | `str` | The problem ID from the input file (`job/problem_id`). |
+| `code` | `str` | `"gra"` (GRAthena++) or `"athk"` (AthenaK). Selects the scraper, the history reader and the native variable names. |
+| `problem_id` | `str` | The problem ID from the input file (`job/problem_id`, AthenaK: `job/basename`). |
 | `dx` | `list[float]` | Grid spacings `[dx1, dx2, dx3]` at the finest refinement level. |
 | `md` | `dict` | Mutable metadata dictionary; may contain `"t_merg"` for merger offset. If `metadata.json` exists in the simulation directory it is read into this dict |
 
@@ -58,6 +65,8 @@ sim.hst  # -> dict
 
 Loads and returns the history (`.hst`) file data. The result is cached after the first call.
 
+AthenaK writes one history file per physics module (`<basename>.mhd.hst`, `<basename>.user.hst`, `<basename>.z4c.user.hst`). Their columns are merged on the common times into one dict, under AthenaK's own column names (`rho-max`, `tot-E`, ...). A column name that occurs in two files is prefixed with the module of the later one (`user.<name>`).
+
 **Returns** – `dict` mapping column names to 1-D NumPy arrays, sorted and deduplicated by iteration or time.
 
 **Example**
@@ -72,10 +81,15 @@ max_rho = sim.hst["max_rho"]
 ### `scrape`
 
 ```python
-sim.scrape  # -> scrape_dir_athdf
+sim.scrape  # -> AthdfScraper | AthkScraper
 ```
 
-Returns the directory scraper (`scrape_dir_athdf`) used internally to locate and read `.athdf` output files. Cached after the first access.
+Returns the directory scraper used internally to locate and read the mesh dumps. Cached after the first access.
+
+- `AthdfScraper` (GRAthena++) reads `<problem_id>.outN.<iter>.athdf`, merging `output-XXXX` restart directories.
+- `AthkScraper` (AthenaK) reads `bin/<basename>.<id>.<NNNNN>.bin`. The output `id` plays the role of `outN`. Dumps are indexed by the cycle stored in their header, because `NNNNN` counts the dumps of one output block and means different times in outputs with different `dt`. Only slices are supported; 3D `.bin` and `.cbin` dumps are not. Outputs written with `ghost_zones = true` are read with their ghost zones, like GRAthena++ dumps; the others get their neighbour data from the [`BlockTree`](datatypes.md#class-blocktree).
+
+Both keep the same `.yaaps_scrape_cache.json` index and offer the same lookups.
 
 ---
 
@@ -113,7 +127,7 @@ Loads tracker (e.g., extrema or puncture) data for the given tracker index.
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `index` | `int` | — | Tracker index. |
-| `prefix` | `str` | `"tra"` | Filename prefix; the file is expected at `{path}/{prefix}.ext{index}.txt`. |
+| `prefix` | `str` | `"tra"` | Filename prefix; the file is expected at `{path}/{prefix}.ext{index}.txt`. Ignored for AthenaK, which reads the compact-object tracker `{path}/{basename}.co_{index}.txt`. |
 
 **Returns** – `dict` mapping column names to NumPy arrays.
 

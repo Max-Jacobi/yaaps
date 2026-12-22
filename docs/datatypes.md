@@ -78,6 +78,8 @@ Interpolate data at arbitrary spatial points and a given time.
 
 **Returns** – Array of interpolated values with shape matching the leading dimensions of `points`. Points outside the domain are set to `NaN`.
 
+**Dumps without ghost zones** – AthenaK `.bin` dumps (unless written with `ghost_zones = true`), and GRAthena++ slices written without ghosts, leave a gap of one cell between the cell centres of adjacent meshblocks. `interp` then builds the ghost layers itself through the snapshot's [`BlockTree`](#class-blocktree), returned by `tree(time)` (`None` for data that carries its own ghosts). Nothing has to be configured.
+
 ---
 
 ## Class: `Native`
@@ -230,6 +232,26 @@ interp(points, time, method='linear') -> np.ndarray
 ```
 
 Interpolates both vector components and returns an array of shape `(2, ...)`.
+
+---
+
+## Class: `BlockTree`
+
+```python
+from yaaps.tree import BlockTree
+
+tree = Native(sim, "rho", "xy").tree(time)
+```
+
+Neighbour tree of one 2D snapshot, built from the logical locations and levels stored in the dump. Neighbours are found by one dict lookup each, with no geometric search.
+
+| Method | Description |
+|--------|-------------|
+| `pad(data, ng=1)` | Returns `(n_mb, na, nb)` block data with `ng` ghost layers per side. A ghost cell is copied from a neighbour on the same level, averaged from the 2x2 cells of a finer one, or interpolated bilinearly from a coarser one. All three are exact for a linear field. Beyond the domain boundary the edge value is repeated. |
+| `pad_coords(x, ng)` | Extends `(n_mb, n)` cell-centre coordinates by `ng` cells on both sides. |
+| `locate(xp, yp)` | Index of the block containing each point (`-1` outside the mesh), found by one sorted lookup per refinement level. |
+
+It assumes one block per in-plane logical location and at most one level of difference between neighbours.
 
 ---
 

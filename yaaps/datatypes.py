@@ -18,6 +18,7 @@ from scipy.interpolate import RegularGridInterpolator
 
 if TYPE_CHECKING:
     from .simulation import Simulation
+    from .tree import BlockTree
 
 Sampling = tuple[str, str] | str
 """Type alias for coordinate sampling specification.
@@ -121,23 +122,33 @@ class MeshData(ABC):
 
         n_ghosts = _n_ghosts[method]
 
-        xmin, xmax = block_x[:, [n_ghosts, -n_ghosts]].T
-        ymin, ymax = block_y[:, [n_ghosts, -n_ghosts]].T
+        tree = self.tree(time)
+        if tree is not None:
+            # dump without ghost zones: build them from the neighbouring blocks
+            n_ghosts = max(n_ghosts, 1)
+            block_x = tree.pad_coords(block_x, n_ghosts)
+            block_y = tree.pad_coords(block_y, n_ghosts)
+            block_data = tree.pad(block_data, n_ghosts)
+            idx = tree.locate(xp, yp)
+            found = idx >= 0
+        else:
+            xmin, xmax = block_x[:, [n_ghosts, -n_ghosts]].T
+            ymin, ymax = block_y[:, [n_ghosts, -n_ghosts]].T
 
-        mask = (
-            (xp[None] >= xmin[:, None])
-            & (xp[None] <= xmax[:, None])
-            & (yp[None] >= ymin[:, None])
-            & (yp[None] <= ymax[:, None])
-        )
+            mask = (
+                (xp[None] >= xmin[:, None])
+                & (xp[None] <= xmax[:, None])
+                & (yp[None] >= ymin[:, None])
+                & (yp[None] <= ymax[:, None])
+            )
 
-        idx = mask.argmax(axis=0)
-        un_idx = np.unique(idx)
+            idx = mask.argmax(axis=0)
+            found = mask.any(axis=0)
 
-        interp_data = np.empty_like(xp)
+        interp_data = np.full(xp.shape, np.nan)
 
-        for ii in un_idx:
-            msk = idx == ii
+        for ii in np.unique(idx[found]):
+            msk = found & (idx == ii)
             x = block_x[ii]
             y = block_y[ii]
             data = block_data[ii]
@@ -146,8 +157,15 @@ class MeshData(ABC):
 
             interp_data[msk] = interp(points[msk])
 
-        interp_data[~mask.any(axis=0)] = np.nan
         return interp_data.reshape(point_shape)
+
+    def tree(self, time: float) -> "BlockTree | None":
+        """
+        Return the neighbour tree of the snapshot at `time`.
+
+        None means the data carries its own ghost zones and needs no tree.
+        """
+        return None
 
 
 class Native(MeshData):
@@ -216,6 +234,14 @@ class Native(MeshData):
         time = self.sim.scrape.get_iter_time(out, it)
         return xyz, data, time
 
+    def tree(self, time: float) -> "BlockTree | None":
+        """Return the neighbour tree if this variable was dumped without ghost zones."""
+        out, _, dg, _ = self.sim.scrape.get_var_info(self.var, self.sampling, self.ghosts)
+        if dg:
+            return None
+        it = self.sim.scrape.get_iter_from_time(self.var, self.sampling, time, self.ghosts)
+        return self.sim.scrape.get_tree(out, tuple(self.sampling), it)
+
     def __repr__(self):
         return f"<Native({self.var})>"
 
@@ -268,8 +294,8 @@ class Derived(MeshData):
                 if all(np.isclose(it, dep.iter_range).any() for dep in self.depends[1:])
             ]
         )
-        out = sim.scrape.get_var_info(self.depends[0].var, self.sampling)[0]
-        self.time_range = np.array([sim.scrape.get_iter_time(out, it) for it in self.iter_range])
+        first = self.depends[0]
+        self.time_range = first.time_range[np.isin(first.iter_range, self.iter_range)]
 
     @lru_cache(maxsize=1)  # noqa: B019 -- intentional per-instance cache of the last loaded snapshot
     def load_data(self, time: float, strip_ghosts: bool = True) -> tuple:
@@ -308,6 +334,10 @@ class Derived(MeshData):
         }
         data = self.definition(*datas, **kwargs)
         return xyz, data, time
+
+    def tree(self, time: float) -> "BlockTree | None":
+        """Return the neighbour tree of the dependencies (they share one grid)."""
+        return self.depends[0].tree(time)
 
     def __repr__(self):
         return f"<Derived({self.var})>"
@@ -372,13 +402,8 @@ class Vector(MeshData):
                 if all(np.isclose(it, dep.iter_range).any() for dep in self.components[1:])
             ]
         )
-        if isinstance(self.components[0], Derived):
-            out = self.sim.scrape.get_var_info(self.components[0].depends[0].var, self.sampling)[0]
-        else:
-            out = self.sim.scrape.get_var_info(self.components[0].var, self.sampling)[0]
-        self.time_range = np.array(
-            [self.sim.scrape.get_iter_time(out, it) for it in self.iter_range]
-        )
+        first = self.components[0]
+        self.time_range = first.time_range[np.isin(first.iter_range, self.iter_range)]
 
     @lru_cache(maxsize=1)  # noqa: B019 -- intentional per-instance cache of the last loaded snapshot
     def load_data(self, time: float) -> tuple:

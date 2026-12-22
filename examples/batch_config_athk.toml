@@ -1,0 +1,100 @@
+# Example TOML configuration for yaaps batch_plots on AthenaK runs.
+#
+# Same schema as batch_config.toml (see there for every option). What differs
+# between the codes:
+#   - History columns keep AthenaK's own names ("rho-max", not "max_rho"). The
+#     three files <basename>.mhd.hst, .user.hst and .z4c.user.hst are merged,
+#     so columns of all of them can be mixed in one plot.
+#   - 2D variables can be given as the short aliases of yaaps.decorations
+#     ("rho", "T", "ye", ...), which resolve to the native name of either code,
+#     or as AthenaK names ("dens", "temperature", "s_00", ...).
+#   - Dumps carry no ghost zones. Contours are interpolated across meshblock
+#     boundaries from the neighbouring blocks.
+#
+# Run with:
+#   python -m yaaps.batch_plots \
+#       --sims /path/to/run1 /path/to/run2 \
+#       --output-dir ./plots \
+#       --config batch_config_athk.toml \
+#       --cpus 8
+
+[hydro_hist]
+type = "hst"
+vars = ["rho-max", "T-max", "alpha-min", "m-ej-bern,m-ej-geod"]
+ylog = ["m-ej-bern,m-ej-geod"]
+formatter = "paper"
+
+[error_hist]
+type = "hst"
+vars = ["H-norm2,C-norm2", "mass", "Xsum-err"]
+ylog = ["H-norm2,C-norm2", "mass", "Xsum-err"]
+[error_hist.funcs]
+mass = "relabs"
+
+[energy_hist]
+type = "hst"
+vars = ["tot-E", "1-KE,2-KE,3-KE", "1-ME,2-ME,3-ME"]
+ylog = ["1-KE,2-KE,3-KE", "1-ME,2-ME,3-ME"]
+
+[rhine_hist]
+type = "hst"
+vars = ["rhine-qdot,rhine-Lfnu", "m-nonNSE"]
+ylog = ["rhine-qdot,rhine-Lfnu", "m-nonNSE"]
+
+[rho_snapshots]
+type = "sim_combined"
+vars = ["rho"]
+sampling = "xy"
+times = [0.0, 25.0, 50.0]
+boundary = 60.0
+vmin = 1e8
+vmax = 1e15
+paper_format = true
+dpi = 200
+
+[T_snapshots]
+type = "sim_combined"
+vars = ["T"]
+sampling = "xy"
+times = [0.0, 25.0, 50.0]
+boundary = 60.0
+norm = "log"
+vmin = 1e-2
+vmax = 1e2
+paper_format = true
+dpi = 200
+
+[[T_snapshots.contour]]
+var = "rho"
+bounds = 60.0
+N_points = 200
+levels = [1e10, 1e13]
+colors = "white"
+linewidths = 1.0
+cbar = false
+
+[state_snapshots]
+type = "var_combined"
+sampling = "xy"
+times = [50.0]
+boundary = 60.0
+dpi = 200
+
+[[state_snapshots.vars]]
+var = "rho"
+vmin = 1e-10
+
+[[state_snapshots.vars]]
+var = "ye"
+
+[[state_snapshots.vars]]
+var = "heating_rate"
+
+# [rho_anim]
+# type = "sim_combined_anim"
+# vars = "rho"
+# sampling = "xy"
+# boundary = 60.0
+# time_every = 1
+# dpi = 150
+# fps = "24"

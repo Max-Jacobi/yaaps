@@ -19,6 +19,7 @@ class FakeScrape:
 
 class FakeSim:
     complete_var = Simulation.complete_var
+    code = "gra"
     scrape = FakeScrape()
 
 

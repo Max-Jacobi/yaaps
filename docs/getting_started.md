@@ -11,6 +11,12 @@ This guide walks you through installing YAAPS, loading your first simulation, an
   - At least one `.inp` or `.par` parameter file
   - `.athdf` volume-data files (for 2D plots)
   - A `.hst` history file (for time-series plots)
+- or an AthenaK run directory containing:
+  - The `.par` parameter file
+  - `bin/*.bin` slice dumps (for 2D plots)
+  - The `<basename>.*.hst` history files (for time-series plots)
+
+Both are opened the same way with `Simulation(path)`. Short variable aliases such as `"rho"`, `"T"` and `"ye"` work for both codes (see [decorations.md](decorations.md)); history columns keep each code's own names, so batch configs are per code (`examples/batch_config.toml`, `examples/batch_config_athk.toml`).
 
 ---
 

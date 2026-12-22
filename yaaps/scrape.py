@@ -1,8 +1,9 @@
 """
-Directory scraper for GRAthena++ athdf output.
+Directory scrapers for GRAthena++ athdf and AthenaK bin output.
 
 This module scrapes a simulation output directory for ``*.athdf`` dump
-files and exposes lookups (variable metadata, grids, field data, time <->
+files (:class:`AthdfScraper`) or AthenaK ``bin/*.bin`` dumps
+(:class:`AthkScraper`) and exposes lookups (variable metadata, grids, field data, time <->
 iteration mapping) needed by :mod:`yaaps.datatypes`.
 
 Unlike a naive scraper, this implementation never assumes iteration
@@ -31,6 +32,8 @@ from functools import lru_cache
 
 import h5py
 import numpy as np
+
+from .tree import BlockTree
 
 
 class IterationNotAvailable(LookupError):
@@ -79,6 +82,37 @@ def _split_chunks(flat: list, sizes: list) -> list:
         chunks.append(list(flat[i : i + size]))
         i += size
     return chunks
+
+
+def athdf_parfile(fn: str) -> list[str]:
+    """
+    Rebuild the parameter-file lines yaaps needs from one athdf dump.
+
+    Stand-in for a missing parameter file: gives job/problem_id, the root
+    mesh and the meshblock size, nothing else.
+    """
+    lines = ["<job>", f"problem_id = {_FN_RE.match(os.path.basename(fn)).group('stem')}"]
+    mesh, block = ["<mesh>"], []
+    with h5py.File(fn, "r") as f:
+        lloc = np.array(f["LogicalLocations"])
+        for d in range(3):
+            xmin, xmax, _ = f.attrs[f"RootGridX{d + 1}"]
+            mesh += [
+                f"nx{d + 1} = {f.attrs['RootGridSize'][d]}",
+                f"x{d + 1}min = {xmin}",
+                f"x{d + 1}max = {xmax}",
+            ]
+            n = int(f.attrs["MeshBlockSize"][d])
+            if n > 1:
+                # MeshBlockSize counts ghost zones. A block at the lower domain
+                # edge starts its faces ng cells before the domain does.
+                faces = f[f"x{d + 1}f"][int(np.argmin(lloc[:, d]))]
+                n -= 2 * round(float((xmin - faces[0]) / (faces[1] - faces[0])))
+            block.append(n)
+    # ponytail: a sliced direction holds one cell, so its block size is taken
+    # from the other directions (cubic blocks)
+    block = [n if n > 1 else max(block) for n in block]
+    return lines + mesh + ["<meshblock>"] + [f"nx{d + 1} = {n}" for d, n in enumerate(block)]
 
 
 class AthdfScraper:
@@ -472,6 +506,18 @@ class AthdfScraper:
         with h5py.File(fn_data, "r") as f:
             return np.array(f["Levels"])
 
+    def _logical(self, out: str, iterate: int) -> tuple:
+        """Return ``(logical locations (n_mb, 3), levels (n_mb,))`` of a dump's blocks."""
+        with h5py.File(self.get_iter_fn(out, iterate), "r") as f:
+            return np.array(f["LogicalLocations"]), np.array(f["Levels"])
+
+    @lru_cache(maxsize=4)  # noqa: B019 -- intentional cache on long-lived scraper instance
+    def get_tree(self, out: str, sampling: tuple, iterate: int) -> BlockTree:
+        """Return the neighbour tree of a dump that was written without ghost zones."""
+        lloc, levels = self._logical(out, iterate)
+        x, y = self.get_grid(out, sampling, iterate)
+        return BlockTree(lloc[:, [int(s[1]) - 1 for s in sampling]], levels, x, y)
+
     def get_var(
         self,
         var: str,
@@ -538,3 +584,240 @@ class AthdfScraper:
                 field_data = field_data[fcn_sl[1:]][None, ...]
 
         return field_data
+
+
+# -- AthenaK ---------------------------------------------------------------
+
+_BIN_RE = re.compile(r"^(?P<stem>.+)\.(?P<out>[^.]+)\.(?P<num>\d+)\.bin$")
+
+
+def _bin_head(fn: str) -> tuple[dict, int]:
+    """Read the text header of an AthenaK .bin dump; return it and the data offset."""
+    with open(fn, "rb") as f:
+        if not f.readline().startswith(b"Athena binary output"):
+            raise OSError(f"{fn} is not an AthenaK binary dump")
+        head: dict = {}
+        while "header offset" not in head:
+            line = f.readline().decode("ascii", "replace").strip()
+            if not line:
+                raise OSError(f"Truncated header in {fn}")
+            if line.startswith("variables:"):
+                head["variables"] = tuple(line.split()[1:])
+            else:
+                key, _, val = line.partition("=")
+                head[key] = val
+        # the parameter file dump of `header offset` bytes follows
+        return head, f.tell() + int(head["header offset"])
+
+
+def bin_parfile(fn: str) -> list[str]:
+    """Return the lines of the parameter file that AthenaK embeds in every .bin dump."""
+    head, start = _bin_head(fn)
+    with open(fn, "rb") as f:
+        f.seek(start - int(head["header offset"]))
+        return f.read(int(head["header offset"])).decode("ascii", "replace").splitlines()
+
+
+def _bin_layout(fn: str) -> tuple[dict, int, np.dtype]:
+    """Return header, data offset and the record dtype of one meshblock."""
+    head, start = _bin_head(fn)
+    with open(fn, "rb") as f:
+        f.seek(start)
+        idx = np.fromfile(f, "<i4", 6)
+        size = f.seek(0, os.SEEK_END)
+    if len(idx) < 6:
+        raise OSError(f"No meshblock data in {fn}")
+    nx1, nx2, nx3 = (idx[1::2] - idx[::2] + 1).tolist()  # cells written per block
+    rec = np.dtype(
+        [
+            ("idx", "<i4", 6),
+            ("lloc", "<i4", 4),  # lx1, lx2, lx3, level
+            ("geom", f"<f{head['size of location']}", 6),  # x1min, x1max, x2min, ...
+            ("data", f"<f{head['size of variable']}", (len(head["variables"]), nx3, nx2, nx1)),
+        ]
+    )
+    if (size - start) % rec.itemsize:
+        raise OSError(f"{fn} is incomplete")
+    return head, start, rec
+
+
+@lru_cache(maxsize=4)
+def _read_bin(fn: str) -> np.ndarray:
+    """Read all meshblock records of an AthenaK .bin dump."""
+    _, start, rec = _bin_layout(fn)
+    return np.fromfile(fn, rec, offset=start)
+
+
+class AthkScraper(AthdfScraper):
+    """
+    Scrape the ``bin/`` directory of an AthenaK run.
+
+    Files are named ``<basename>.<id>.<NNNNN>.bin``. The output ``id`` plays
+    the role of the athdf "outN" set. NNNNN counts the dumps of one output
+    block, so it means different times in outputs with different ``dt``;
+    dumps are therefore indexed by the cycle stored in their header, which
+    is shared by all outputs. AthenaK restarts in place and keeps numbering,
+    so there are no restart directories to merge.
+
+    Blocks carry no coordinates: cell positions are built from the block
+    bounds. Ghost zones are present only in outputs with ``ghost_zones =
+    true``; for the others :meth:`get_tree` supplies neighbour data.
+    """
+
+    def _scan(self) -> None:
+        bin_dir = os.path.join(self.dir_data, "bin")
+        try:
+            with open(self._cache_path()) as f:
+                cached = json.load(f)["athk"]
+        except (OSError, ValueError, KeyError, TypeError):
+            cached = {}
+
+        raw: dict[str, list] = {}
+        try:
+            entries = list(os.scandir(bin_dir))
+        except OSError as exc:
+            raise RuntimeError(f"Cannot list directory {bin_dir}: {exc}") from exc
+        for entry in entries:
+            m = _BIN_RE.match(entry.name)
+            if m is None:
+                continue
+            st = entry.stat()
+            raw.setdefault(m.group("out"), []).append(
+                (int(m.group("num")), entry.name, entry.path, st.st_mtime, st.st_size)
+            )
+        if not raw:
+            raise RuntimeError(f"No bin files found under {bin_dir}")
+
+        new_cache = {}
+        for out, files in raw.items():
+            files.sort()
+            fns: dict[int, str] = {}
+            times: dict[int, float] = {}
+            mtimes: dict[int, float] = {}
+            for i, (_num, name, path, mtime, size) in enumerate(files):
+                is_last = i == len(files) - 1
+                c = cached.get(name)
+                # the newest dump may still be written: always read it live
+                if not is_last and c is not None and int(c[0]) == int(mtime) and c[1] == size:
+                    time_val, cycle = c[2], c[3]
+                else:
+                    try:
+                        if is_last:
+                            head, _, rec = _bin_layout(path)
+                            self._out_variable_names[out] = head["variables"]
+                            self._out_max_shape[out] = rec["data"].shape[:0:-1]  # nx1, nx2, nx3
+                        else:
+                            head, _ = _bin_head(path)
+                        time_val, cycle = float(head["time"]), int(head["cycle"])
+                    except (OSError, ValueError, KeyError):
+                        if not is_last:
+                            warnings.warn(
+                                f"Could not read header of {path}; skipping.",
+                                RuntimeWarning,
+                                stacklevel=2,
+                            )
+                        continue
+                new_cache[name] = [mtime, size, time_val, cycle]
+                # two files of one cycle (stale dump of an abandoned branch): newer wins
+                if cycle in fns and mtimes[cycle] > mtime:
+                    continue
+                fns[cycle], times[cycle], mtimes[cycle] = path, time_val, mtime
+            if not fns:
+                continue
+            if out not in self._out_max_shape:  # newest dump unreadable: ask the one before
+                head, _, rec = _bin_layout(fns[max(fns)])
+                self._out_variable_names[out] = head["variables"]
+                self._out_max_shape[out] = rec["data"].shape[:0:-1]
+            iters_sorted = sorted(fns)
+            self._fns[out] = fns
+            self._times[out] = times
+            self._iters_arr[out] = np.array(iters_sorted, dtype=np.int64)
+            self._times_arr[out] = np.array([times[it] for it in iters_sorted], dtype=np.float64)
+
+        if not self._fns:
+            raise RuntimeError(f"No readable bin files found under {bin_dir}")
+        self._save_cache({"version": _CACHE_VERSION, "athk": new_cache})
+
+    def _parse_to_var_key(self) -> dict:
+        var_map = {}
+        for out in self._fns:
+            dim_xyz = self._out_max_shape[out]
+            # ghost_zones = true adds nghost cells per side, except along a slice
+            extra = {d - n for d, n in zip(dim_xyz, self.N_B, strict=True) if d > 1}
+            if len(extra) != 1 or min(extra) < 0 or min(extra) % 2:
+                warnings.warn(
+                    f"Output {out!r} writes {dim_xyz} cells per block, which does not fit "
+                    f"the meshblock size {self.N_B}; skipping.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                continue
+            slicing = tuple(f"x{ix + 1}" for ix in range(3) if dim_xyz[ix] > 1)
+            have_ghosts, dg = self._get_ghosts(dim_xyz, self.N_B)
+            self._out_ng[out] = (dim_xyz, dg)
+            for var_index, var in enumerate(self._out_variable_names[out]):
+                var_map[(var, slicing, have_ghosts)] = (out, var_index, dg, None)
+        return var_map
+
+    def _blocks(self, out: str, iterate: int) -> np.ndarray:
+        return _read_bin(self.get_iter_fn(out, iterate))
+
+    def _logical(self, out: str, iterate: int) -> tuple:
+        lloc = self._blocks(out, iterate)["lloc"]
+        return lloc[:, :3], lloc[:, 3]
+
+    def get_grid_levels(self, out: str, iterate: int = 0) -> np.ndarray:
+        """Return the refinement levels each MeshBlock lives on."""
+        return self._blocks(out, iterate)["lloc"][:, 3].copy()
+
+    def get_grid(self, out: str, sampling, iterate: int = 0, strip_dg: int = 0) -> tuple:
+        """Build cell-centre ("x1v") or face ("x1f") coordinates from the block bounds."""
+        mb = self._blocks(out, iterate)
+        _, ng = self._out_ng[out]
+        xyz = []
+        for grid_var in sampling:
+            d = int(grid_var[1]) - 1
+            # the bounds are those of the block proper, ghost zones lie outside
+            lo, hi = mb["geom"][:, 2 * d, None], mb["geom"][:, 2 * d + 1, None]
+            n = mb["data"].shape[4 - d]
+            cell = np.arange(n + 1) if grid_var.endswith("f") else np.arange(n) + 0.5
+            xyz.append(lo + (hi - lo) * (cell - ng) / (n - 2 * ng))
+        if strip_dg > 0:
+            var_sl, _ = self.slicer_physical(ng, tuple(sampling), dg=ng - strip_dg)
+            xyz = [gr[sl] for gr, sl in zip(xyz, var_sl, strict=True)]
+        return tuple(xyz)
+
+    def get_var(
+        self,
+        var: str,
+        sampling,
+        iterate: int = 0,
+        with_ghosts: bool = False,
+        strip_dg: int = 0,
+    ) -> np.ndarray:
+        """Extract field data for a variable at a given iteration, as (n_mb, n_a, n_b)."""
+        sampling, (out, var_index, _, _) = self._parse_var_info(var, sampling, with_ghosts)
+        field = self._blocks(out, iterate)["data"][:, var_index].transpose(0, 3, 2, 1)
+        sliced = tuple(ax for ax in (1, 2, 3) if field.shape[ax] == 1)
+        field = field.squeeze(axis=sliced)
+        if strip_dg > 0:
+            _, ng = self._out_ng[out]
+            _, fcn_sl = self.slicer_physical(ng, sampling, dg=ng - strip_dg)
+            field = field[fcn_sl]
+        return field.astype(np.float64)
+
+    def get_grid_and_var(
+        self,
+        out: str,
+        var: str,
+        sampling,
+        iterate: int = 0,
+        with_ghosts: bool = False,
+        strip_dg: int = 0,
+    ) -> tuple:
+        """Extract grid coordinates and field data together (one cached file read)."""
+        sampling, _ = self._parse_var_info(var, sampling, with_ghosts)
+        return (
+            self.get_grid(out, sampling, iterate, strip_dg),
+            self.get_var(var, sampling, iterate, with_ghosts, strip_dg),
+        )
