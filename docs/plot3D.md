@@ -18,7 +18,7 @@ from yaaps.plot3D import IsoPlot, VolumePlot, resample, to_pyvista
 resample(src, time, bounds, shape=128, center=(0, 0, 0))  # -> (values, origin, spacing)
 ```
 
-Samples 3D data on a uniform box with the linear interpolation of [`MeshData.interp`](datatypes.md).
+Samples 3D data on a uniform box with the linear interpolation of [`MeshData.interp`](datatypes.md). Variables with a logarithmic colour scale are interpolated in the logarithm, see `log_interp` there.
 
 **Parameters**
 

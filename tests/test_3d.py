@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 import test_athk
 
-from yaaps.datatypes import Derived, Native, Plane, plane_frame
+from yaaps.datatypes import Derived, MeshData, Native, Plane, plane_frame
 from yaaps.plot2D import ColorPlot, ContourPlot, QuiverPlot, StreamPlot
 from yaaps.recipes2D import untangle_xyz
 from yaaps.simulation import Simulation
@@ -78,6 +78,12 @@ def run(tmp_path):
     return str(d)
 
 
+@pytest.fixture(autouse=True)
+def linear_interpolation(monkeypatch):
+    """The test fields are linear, also the density, which is otherwise interpolated in the log."""
+    monkeypatch.setattr(MeshData, "log_interp", False)
+
+
 def _points(n=2000, seed=0):
     # Ghosts beyond the domain boundary repeat the edge value. A fine ghost next
     # to it is interpolated from one, so stay 3/4 of a root cell away.
@@ -103,6 +109,31 @@ def test_linear_field_is_reproduced(run):
     assert list(np.isnan(rho.interp(outside, 1.0))) == [True, True, True, False]
     with pytest.raises(ValueError, match="linearly"):
         rho.interp(pts, 1.0, method="cubic")
+
+
+def test_log_interpolation(run):
+    rho = Native(Simulation(run), "rho", "xyz")
+    (x, y, z), _, t = rho.load_data(1.0)
+    k = np.array([0.9, -0.6, 0.4])
+    data = np.exp(
+        k[0] * x[:, :, None, None] + k[1] * y[:, None, :, None] + k[2] * z[:, None, None, :]
+    )
+    tree, pts = rho.tree(t), _points()
+    truth = np.exp(pts @ k)
+    log, lin = tree.interp(data, pts, log=True), tree.interp(data, pts)
+    # exact within a refinement level; ghosts of a coarser or finer neighbour are built linearly
+    assert np.median(np.abs(log / truth - 1)) < 1e-12
+    assert np.abs(log / truth - 1).max() < 0.5 * np.abs(lin / truth - 1).max()
+    # cells that are not positive fall back to the linear blend
+    data[0] = 0.0
+    mixed = tree.interp(data, pts, log=True)
+    assert np.isfinite(mixed).all() and (mixed >= 0).all()
+    # the density of either code is interpolated in the log by default, other variables are not
+    from yaaps.decorations import log_scaled
+
+    assert log_scaled("dens") and log_scaled("hydro.prim.rho") and not log_scaled("velx")
+    rho.log_interp = None
+    assert not np.allclose(rho.interp(pts, 1.0), tree.interp(rho.load_data(1.0)[1], pts))
 
 
 def test_coarsened_dump(run, tmp_path):

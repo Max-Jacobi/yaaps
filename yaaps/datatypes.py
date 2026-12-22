@@ -17,6 +17,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 from scipy.interpolate import RegularGridInterpolator
 
+from .decorations import log_scaled
+
 if TYPE_CHECKING:
     from .simulation import Simulation
     from .tree import BlockTree
@@ -52,6 +54,9 @@ class MeshData(ABC):
     sim: "Simulation"
     var: str
     sampling: tuple[str, ...]
+    # 3D data: interpolate the logarithm (True), the values (False), or decide by
+    # the variable's default colour scale (None, logarithmic for densities)
+    log_interp: bool | None = None
     iter_range: np.ndarray
     time_range: np.ndarray
 
@@ -109,7 +114,8 @@ class MeshData(ABC):
             time: Simulation time to load data at.
             method: Interpolation method, one of 'nearest', 'linear',
                 'slinear', 'cubic', 'quintic', 'pchip'. 3D data is
-                interpolated linearly only.
+                interpolated linearly only, in the logarithm for variables
+                with a logarithmic colour scale (see `log_interp`).
 
         Returns:
             (N,) array of interpolated data values. Points outside the
@@ -127,7 +133,8 @@ class MeshData(ABC):
             _, block_data, time = self.load_data(time)
             tree = self.tree(time)
             assert tree is not None  # Native and Derived have one for every 3D dump
-            return tree.interp(block_data, points)
+            log = log_scaled(self.var) if self.log_interp is None else self.log_interp
+            return tree.interp(block_data, points, log=log)
 
         points = np.atleast_2d(points)
         point_shape = points.shape[:-1]

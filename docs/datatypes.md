@@ -84,6 +84,8 @@ Interpolate data at arbitrary spatial points and a given time.
 
 **3D data** always goes through the tree (`BlockTree.interp`), also when the file has ghost zones. They are stripped and rebuilt from the neighbouring blocks, and only for the blocks that own a query point. The whole variable is held in memory as float64 (`n_blocks * nx1 * nx2 * nx3 * 8` bytes).
 
+3D variables with a logarithmic default colour scale (densities, energies, opacities) are interpolated in the logarithm. A steep edge sampled by coarse cells, such as a stellar surface or a tidal arm in a coarsened dump, otherwise bleeds about one cell outwards, and by a different amount on each refinement level. Set `data.log_interp = False` (or `True`) on a `Native` or `Derived` to choose yourself, for a `Plane` on its `src`. Points with a cell that is not positive are interpolated linearly. 2D slice dumps are not affected.
+
 Beyond a domain boundary the ghost cells repeat the edge value. The result is therefore not exact for a linear field within half a cell of the boundary, and within 3/4 of a coarse cell where a refinement boundary meets it.
 
 ---
@@ -315,7 +317,7 @@ Neighbour tree of one snapshot, built from the logical locations and levels stor
 | `pad(data, ng=1, blocks=None)` | Returns `(n_mb, n1, ..)` block data with `ng` ghost layers per side. A ghost cell is copied from a neighbour on the same level, averaged from the 2^nd cells of a finer one, or interpolated linearly from a coarser one. All three are exact for a linear field. Beyond the domain boundary the edge value is repeated. With `blocks` only those blocks are padded (`ng = 1` only) and the rows of the result follow `blocks`. They are identical to the same rows of the full pad. |
 | `pad_coords(x, ng)` | Extends `(n_mb, n)` cell-centre coordinates by `ng` cells on both sides. |
 | `locate(*points)` | Index of the block containing each point (`-1` outside the mesh), found by one sorted lookup per refinement level. Takes one coordinate array per axis. |
-| `interp(data, points)` | Linear interpolation of block data at `points` of shape `(..., nd)`, NaN outside the mesh. Only the blocks that own a point are padded. |
+| `interp(data, points, log=False)` | Linear interpolation of block data at `points` of shape `(..., nd)`, NaN outside the mesh. Only the blocks that own a point are padded. With `log` the logarithm is interpolated; points with a cell that is not positive stay linear. |
 
 It assumes one block per logical location and at most one level of difference between neighbours.
 

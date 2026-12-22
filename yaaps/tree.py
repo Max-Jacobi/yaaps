@@ -202,13 +202,17 @@ class BlockTree:
                     dst[np.ix_(*c)] = fine.reshape(shape).mean(mean_axes)
         return out if blocks is None else out[[row[m] for m in np.asarray(blocks).tolist()]]
 
-    def interp(self, data: np.ndarray, points: np.ndarray) -> np.ndarray:
+    def interp(self, data: np.ndarray, points: np.ndarray, log: bool = False) -> np.ndarray:
         """
         Interpolate (n_mb, n1, ..) block data linearly at `points` (..., nd).
 
         Each point takes the 2^nd cell centres around it in the block that owns
         it, padded by one ghost layer. Only the blocks that own a point are
         padded. Points outside the mesh give NaN.
+
+        With `log` the logarithm of the data is interpolated, which keeps a
+        steep edge (a stellar surface on coarse cells) from bleeding a cell
+        outwards. Points with a cell that is not positive stay linear.
         """
         points = np.asarray(points, dtype=np.float64)
         shape = points.shape[:-1]
@@ -233,11 +237,17 @@ class BlockTree:
             i = np.clip(np.floor(c).astype(np.int64), 0, n)
             cell.append(i)
             frac.append(c - i)
-        val = 0.0
-        for corner in product((0, 1), repeat=self.nd):
-            w = 1.0
-            for o, t in zip(corner, frac, strict=True):
-                w = w * (t if o else 1 - t)
-            val = val + w * padded[(rows, *(i + o for i, o in zip(cell, corner, strict=True)))]
+        val, logval = 0.0, 0.0
+        with np.errstate(divide="ignore", invalid="ignore"):
+            for corner in product((0, 1), repeat=self.nd):
+                w = 1.0
+                for o, t in zip(corner, frac, strict=True):
+                    w = w * (t if o else 1 - t)
+                v = padded[(rows, *(i + o for i, o in zip(cell, corner, strict=True)))]
+                val = val + w * v
+                if log:
+                    logval = logval + w * np.log(v)
+        if log:
+            val = np.where(np.isfinite(logval), np.exp(logval), val)
         values[found] = val
         return values.reshape(shape)

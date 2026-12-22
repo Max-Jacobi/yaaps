@@ -162,6 +162,12 @@ def canonical(var: str) -> str:
     return _athk_to_gra.get(var, var)
 
 
+def log_scaled(var: str) -> bool:
+    """Whether `var` has a logarithmic colour scale by default (unknown variables: no)."""
+    default = _color_kwargs_default.get(canonical(var))
+    return default is not None and default({}).get("norm") == "log"
+
+
 def update_color_kwargs(var: str, kwargs: dict, data: np.ndarray) -> dict:
     """
     Update color-related keyword arguments based on the variable and data.
