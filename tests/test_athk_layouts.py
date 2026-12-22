@@ -117,3 +117,23 @@ def test_parameter_names_need_not_be_identifiers():
         ["<eos>", "nb_min_fm-3                  = 6e-8", "<job>", "basename = x"]
     )
     assert inp.data["eos"]["nb_min_fm-3"] == 6e-8
+
+
+def test_index_cache_of_a_read_only_run_goes_to_the_user_cache(run, tmp_path, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    os.chmod(run, 0o555)
+    try:
+        sim = Simulation(run)
+        times = list(sim.scrape.get_available_times("dens", XY, False))
+        (cache,) = (tmp_path / "cache" / "yaaps").iterdir()
+        assert not os.path.exists(os.path.join(run, ".yaaps_scrape_cache.json"))
+        # a second start takes the dumps from that cache: one header per output is read
+        import yaaps.scrape
+
+        calls = []
+        layout = yaaps.scrape._bin_layout
+        monkeypatch.setattr(yaaps.scrape, "_bin_layout", lambda fn: calls.append(fn) or layout(fn))
+        assert list(Simulation(run).scrape.get_available_times("dens", XY, False)) == times
+        assert len(calls) == len(sim.scrape._fns) and cache.stat().st_size > 0
+    finally:
+        os.chmod(run, 0o755)

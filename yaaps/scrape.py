@@ -24,6 +24,7 @@ step (symlink farm + ascii concatenation) is needed beforehand.
 """
 
 import bisect
+import hashlib
 import json
 import os
 import re
@@ -335,7 +336,16 @@ class AthdfScraper:
             self._out_num_variables[out] = num_variables
 
     def _cache_path(self) -> str:
-        return os.path.join(self.dir_data, _CACHE_BASENAME)
+        """
+        The index cache: in the data directory, or below ``~/.cache/yaaps``
+        for a directory we may not write to (somebody else's run), which
+        would otherwise be scanned again on every start.
+        """
+        if os.access(self.dir_data, os.W_OK):
+            return os.path.join(self.dir_data, _CACHE_BASENAME)
+        root = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+        name = hashlib.sha1(os.path.realpath(self.dir_data).encode()).hexdigest()[:16]
+        return os.path.join(root, "yaaps", f"scrape_{name}.json")
 
     def _load_cache(self) -> dict | None:
         try:
@@ -353,6 +363,7 @@ class AthdfScraper:
         path = self._cache_path()
         tmp = f"{path}.tmp{os.getpid()}"
         try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(tmp, "w") as f:
                 json.dump(data, f)
             os.replace(tmp, path)

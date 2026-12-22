@@ -94,7 +94,7 @@ Returns the directory scraper used internally to locate and read the mesh dumps.
 - `AthdfScraper` (GRAthena++) reads `<problem_id>.outN.<iter>.athdf`, merging `output-XXXX` restart directories.
 - `AthkScraper` (AthenaK) reads `bin/<basename>.<id>.<NNNNN>.bin` and the coarsened `cbin_*/<basename>.<id>.<NNNNN>.cbin`, in the run directory or in its restart directories. The output `id` plays the role of `outN`. Dumps are indexed by the cycle stored in their header, because `NNNNN` counts the dumps of one output block and means different times in outputs with different `dt`. Slices and 3D dumps are both indexed; 3D dumps larger than 256 MB are memory-mapped. Dumps written with `single_file_per_rank` (`bin/rank_XXXXXXXX/`) are joined. Outputs written with `ghost_zones = true` are read with their ghost zones, like GRAthena++ dumps; the others get their neighbour data from the [`BlockTree`](datatypes.md#class-blocktree).
 
-Both keep the same `.yaaps_scrape_cache.json` index and offer the same lookups.
+Both keep the same `.yaaps_scrape_cache.json` index and offer the same lookups. For a run directory that is not writable (somebody else's run) the index is kept below `~/.cache/yaaps` instead.
 
 ---
 
