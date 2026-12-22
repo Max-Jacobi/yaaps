@@ -108,3 +108,12 @@ def test_times_pm_counts_from_the_merger(run):  # noqa: F811
     assert _safe_color_plot(sim, ax, kwargs, times[1] + _pm(sim, cfg)) is None
     assert "1.00" in ax.get_title()  # the dump at t = 2, labelled with its time after merger
     plt.close(fig)
+
+
+def test_parameter_names_need_not_be_identifiers():
+    from yaaps.input import Input
+
+    inp = Input.from_lines(
+        ["<eos>", "nb_min_fm-3                  = 6e-8", "<job>", "basename = x"]
+    )
+    assert inp.data["eos"]["nb_min_fm-3"] == 6e-8

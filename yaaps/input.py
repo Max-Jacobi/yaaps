@@ -89,7 +89,8 @@ class Input(Mapping):
                     continue
 
                 # Check if the line contains a parameter (key-value pair)
-                match_param = re.match(r"^(\w+)\s*=\s*(.+)$", line)
+                # names are not always identifiers (AthenaK: "nb_min_fm-3")
+                match_param = re.match(r"^([^\s=]+)\s*=\s*(.+)$", line)
                 if current_section is None:
                     raise ValueError("File does not start with a section header")
                 if not match_param:
